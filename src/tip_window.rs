@@ -56,7 +56,7 @@
 //! 同时**要求 `SendContext` 是 blockhash 模式**：nonce 模式下同一账户的多轮 build
 //! 会互相冲突（同一 nonce 只能 advance 一次），直接返回 `TipWindowError::NonceContext`。
 
-use ahash::AHashSet as HashSet;
+use hashbrown::HashSet;
 use nonce_cache::{
     ConfirmSetOutcome, SigErr, TxConfirmError, confirm_set,
     tx_result_channel::{self, TxResultEvent},

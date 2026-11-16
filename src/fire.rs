@@ -4,7 +4,7 @@
 //! block 结束时 TxEnvelope 被 drop（借用释放），再 Arc::clone 用于 spawn。
 //! 这样避免了 TxEnvelope<'a, C> 的 'a 生命周期跨 spawn 边界问题。
 
-use ahash::AHashSet as HashSet;
+use hashbrown::HashSet;
 use sol_tx_send::platform_clients::{BuildTx, BuildV0Tx, BuildV1Tx, HashParam, SendTx, V1TxConfig};
 use solana_sdk::{
     instruction::Instruction,

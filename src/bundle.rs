@@ -27,7 +27,7 @@
 //!     .await?;
 //! ```
 
-use ahash::AHashSet as HashSet;
+use hashbrown::HashSet;
 use grpc_client::TransactionFormat;
 use nonce_cache::{TxConfirmError, confirm_success_tx, tx_result_channel};
 use sol_tx_send::platform_clients::{BundleBuilder, BundleBuilderV1, BundleError, BundleSender, HashParam, V1TxConfig};

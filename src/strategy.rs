@@ -13,7 +13,7 @@
 use crate::{
     CostConfig, CostTxConfig, SendContext, SendRoute, TipStrategy, TxDispacher, fire::fire_client, fire::fire_v1_client,
 };
-use ahash::AHashSet as HashSet;
+use hashbrown::HashSet;
 use grpc_client::TransactionFormat;
 use nonce_cache::{TxConfirmError, confirm_tx, tx_result_channel};
 use sol_slot_leader::SlotOracle;

@@ -75,6 +75,8 @@ harmonic        = []
 syncro          = []
 
 [dependencies]
+# foldhash::fast 作为默认 hasher（hashbrown::DefaultHashBuilder）
+hashbrown = { version = "0.15.5", features = ["serde"] }
 sol-slot-leader = { git = "https://github.com/miaomiaowu0428/sol-slot-leader.git", branch = "main" }
 sol-tx-send     = { git = "https://github.com/miaomiaowu0428/sol-tx-sender.git", branch = "main" }
 nonce_cache     = { git = "https://github.com/miaomiaowu0428/nonce_cache.git", branch = "main" }
@@ -83,7 +85,6 @@ tokio           = { version = "1", features = ["full"] }
 log             = "0.4"
 libc            = "0.2"
 anyhow          = "1"
-ahash           = "0.8"
 solana-sdk = "4.0.0"
 solana-client = "4.2.2"
 serde = { version = "1", features = ["derive"] }

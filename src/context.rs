@@ -138,7 +138,7 @@ pub fn merge_alts(
     existing: &[AddressLookupTableAccount],
     new: impl IntoIterator<Item = AddressLookupTableAccount>,
 ) -> (Vec<AddressLookupTableAccount>, usize) {
-    let mut seen: ahash::AHashSet<Pubkey> = existing.iter().map(|a| a.key).collect();
+    let mut seen: hashbrown::HashSet<Pubkey> = existing.iter().map(|a| a.key).collect();
     let mut merged = existing.to_vec();
     let mut added = 0usize;
     for a in new {

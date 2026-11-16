@@ -1046,7 +1046,7 @@ impl<O: SlotOracle> TxDispacher<O> {
         // 不同目标地区可能退化到同一个 endpoint（该平台在那一带没有机房），
         // 按 URL 去重，避免同一个 origin 被重复 ping。
         targets.retain(|t| !t.url.trim().is_empty());
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = hashbrown::HashSet::new();
         targets.retain(|t| seen.insert(t.url.clone()));
         targets
     }
@@ -1098,7 +1098,7 @@ impl<O: SlotOracle> TxDispacher<O> {
         let client = self.flash_block.as_ref()?;
         // 同步 fire-and-forget 路径没有 async scope，用 sync_scope 把 key profile 带进去。
         sync_scoped_by_ctx(ctx, || {
-            let mut sigs = ahash::AHashSet::new();
+            let mut sigs = hashbrown::HashSet::new();
             fire::fire_client(client, ixs, &ctx.payer, None, &ctx.hash_param, &cu, &ctx.alt, None, &mut sigs);
             sigs.into_iter().next()
         })
@@ -1530,7 +1530,7 @@ impl<O: SlotOracle> TxDispacher<O> {
     ) -> Option<solana_sdk::signature::Signature> {
         let client = self.flash_block.as_ref()?;
         sync_scoped_by_ctx(ctx, || {
-            let mut sigs = ahash::AHashSet::new();
+            let mut sigs = hashbrown::HashSet::new();
             fire::fire_v1_client(client, ixs, ctx, None, config, None, &mut sigs);
             sigs.into_iter().next()
         })

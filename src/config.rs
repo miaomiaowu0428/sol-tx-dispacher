@@ -445,7 +445,7 @@ impl<O: SlotOracle> TxDispacher<O> {
         // 声明了 profile、但一个 `<ENV>_<PROFILE>` 都没配到 → 运行时用它会**静默回退
         // 默认 key**（稀疏覆盖的代价）。这里提前告警，避免「以为换了 key 其实没换」。
         if !key_profiles.is_empty() {
-            let registered: std::collections::HashSet<String> = d
+            let registered: hashbrown::HashSet<String> = d
                 .channels()
                 .iter()
                 .flat_map(|c| c.key_profiles.iter().cloned())

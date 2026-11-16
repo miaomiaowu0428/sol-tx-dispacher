@@ -30,7 +30,7 @@ use sol_tx_send::platform_clients::{
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
 use solana_sdk::transaction::VersionedTransaction;
-use std::collections::HashMap;
+use hashbrown::HashMap;
 use std::fmt::Display;
 use std::sync::Arc;
 

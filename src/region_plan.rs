@@ -19,7 +19,7 @@
 
 use anyhow::{Context, Result};
 use sol_tx_send::platform_clients::Region;
-use std::collections::HashSet;
+use hashbrown::HashSet;
 
 /// 内嵌的默认计划（`config/RegionPlan.toml`，编译期打进二进制）。
 pub const DEFAULT_PLAN: &str = include_str!("../config/RegionPlan.toml");
