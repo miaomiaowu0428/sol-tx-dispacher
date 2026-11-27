@@ -773,6 +773,9 @@ pub(crate) async fn run_with_clients(
             match (c.build)(ixs, &ctx.payer, &tip_in, &ctx.hash_param, config, memo.clone()) {
                 Ok((sig, tx)) => {
                     built += 1;
+                    // 每一轮/每个平台都是**不同的交易（不同签名）**，逐个上报给调用方，
+                    // 它才能精确认领自己发出去的这笔。
+                    ctx.notify_fired(sig);
                     by_sig.entry(sig).or_insert_with(|| (round, c.display.clone()));
                     variants.push(PlannedSend {
                         round,

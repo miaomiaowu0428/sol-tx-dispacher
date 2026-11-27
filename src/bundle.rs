@@ -44,6 +44,8 @@ use solana_sdk::{
 /// 收集全部成功签名，全部失败才返回错误。
 pub struct MultiBundleSender {
     builders: Vec<BundleBuilder>,
+    /// 可选：签名已生成、即将进入确认阶段时回调（见 [`crate::FiredHook`]）。
+    fired: Option<crate::FiredHook>,
 }
 
 /// [`MultiBundleSender::append`] 失败时携带所有保留的 builder（含失败平台的原状态），
@@ -66,13 +68,23 @@ impl MultiBundleSender {
     pub fn new(senders: Vec<Box<dyn BundleSender>>) -> Self {
         Self {
             builders: senders.into_iter().map(BundleBuilder::new).collect(),
+            fired: None,
         }
     }
 
     /// 从一组已构建的 builder 恢复（配合 [`MultiBundleError::into_builders`] 在 append
     /// 失败后继续追加交易）。
     pub fn from_builders(builders: Vec<BundleBuilder>) -> Self {
-        Self { builders }
+        Self { builders, fired: None }
+    }
+
+    /// 设置「签名已就绪」回调（opt-in，见 [`crate::FiredHook`]）。
+    ///
+    /// 触发时机：所有平台的 bundle **都发出去、签名收齐之后，进入确认之前** ——
+    /// 比 `send()` 返回早（后者还要等上链确认），足以让调用方的链上监听提前认领这些签名。
+    pub fn with_fired(mut self, hook: crate::FiredHook) -> Self {
+        self.fired = Some(hook);
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -162,7 +174,14 @@ impl MultiBundleSender {
             });
         }
 
-        // 4. 确认：忽略交易失败/Meta 缺失（打日志继续等），只等成功或超时
+        // 4. 签名已知：先通知调用方（早于确认，便于链上监听提前认领），再进确认。
+        if let Some(hook) = &self.fired {
+            for sig in &watch_sigs {
+                hook(*sig);
+            }
+        }
+
+        // 5. 确认：忽略交易失败/Meta 缺失（打日志继续等），只等成功或超时
         confirm_success_tx(rx, watch_sigs, confirm_timeout_secs).await
     }
 }
@@ -190,6 +209,8 @@ impl MultiBundleSender {
 /// V1 版多平台 bundle 发送器（与 [`MultiBundleSender`] 一一对应）。
 pub struct MultiBundleSenderV1 {
     builders: Vec<BundleBuilderV1>,
+    /// 可选：签名已就绪回调（见 [`crate::FiredHook`]）。
+    fired: Option<crate::FiredHook>,
 }
 
 /// [`MultiBundleSenderV1::append`] 失败时携带所有保留的 builder。
@@ -209,12 +230,21 @@ impl MultiBundleSenderV1 {
     pub fn new(senders: Vec<Box<dyn BundleSender>>) -> Self {
         Self {
             builders: senders.into_iter().map(BundleBuilderV1::new).collect(),
+            fired: None,
         }
     }
 
     /// 从一组已构建的 builder 恢复（配合 [`MultiBundleErrorV1::into_builders`]）。
     pub fn from_builders(builders: Vec<BundleBuilderV1>) -> Self {
-        Self { builders }
+        Self { builders, fired: None }
+    }
+
+    /// 设置「签名已就绪」回调（opt-in，见 [`crate::FiredHook`]）。
+    ///
+    /// 与 V0 版同一时机：所有平台 bundle 发完、签名收齐之后、进入确认之前。
+    pub fn with_fired(mut self, hook: crate::FiredHook) -> Self {
+        self.fired = Some(hook);
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -291,7 +321,14 @@ impl MultiBundleSenderV1 {
             });
         }
 
-        // 4. 确认：忽略交易失败/Meta 缺失（打日志继续等），只等成功或超时
+        // 4. 签名已知：先通知调用方（早于确认，便于链上监听提前认领），再进确认。
+        if let Some(hook) = &self.fired {
+            for sig in &watch_sigs {
+                hook(*sig);
+            }
+        }
+
+        // 5. 确认：忽略交易失败/Meta 缺失（打日志继续等），只等成功或超时
         confirm_success_tx(rx, watch_sigs, confirm_timeout_secs).await
     }
 }

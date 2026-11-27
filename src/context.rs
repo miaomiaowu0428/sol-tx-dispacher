@@ -8,9 +8,21 @@
 use crate::channel_pool::KeyProfile;
 use sol_tx_send::platform_clients::HashParam;
 use solana_sdk::{message::AddressLookupTableAccount, pubkey::Pubkey, signature::Keypair, signer::Signer};
+use solana_sdk::signature::Signature;
 use std::sync::Arc;
 
-/// 发送上下文：payer、hash（nonce / blockhash）、ALT、可选的 key profile。
+/// 「签名已生成、即将发出」回调。
+///
+/// 每 build 出一笔要发的交易就回调一次（**同一批可能回调多次**：全平台广播时每个通道
+/// 的 tip 不同 → 交易不同 → 签名不同）。用途是让调用方拿到**本次发送真正持有的签名集合**，
+/// 从而能精确认领「链上这笔是不是我发的」——
+/// 见 [`SendContext::with_fired`]。
+///
+/// ⚠️ 回调在**发送热路径**上同步执行：只允许做「塞进一个 HashSet」这种量级的事，
+/// 绝不能 await / 加锁等待 / 打日志刷屏。
+pub type FiredHook = Arc<dyn Fn(Signature) + Send + Sync>;
+
+/// 发送上下文：payer、hash（nonce / blockhash）、ALT、可选的 key profile、可选的签名回调。
 #[derive(Clone)]
 pub struct SendContext {
     pub payer: Arc<Keypair>,
@@ -23,6 +35,13 @@ pub struct SendContext {
     /// 本次发送（见 `channel_pool` 模块）。**只影响本次调用**，不改全局状态，
     /// 也不影响保活。
     pub key_profile: Option<KeyProfile>,
+    /// 本次发送的签名回调（见 [`FiredHook`]）。**默认 `None`，不改变任何现有行为**。
+    ///
+    /// 覆盖：V0/V1 单笔（`fire_client` / `fire_v1_client`）、全平台广播
+    /// （`fire_all_parallel*` 的 inline build）、`send_tip_window` 的每一轮、
+    /// 以及 `MultiBundleSender*`（`.with_fired()` 设置后，在并发发送收齐签名、
+    /// **进入确认之前**回调）。
+    pub fired: Option<FiredHook>,
 }
 
 impl SendContext {
@@ -32,6 +51,25 @@ impl SendContext {
             hash_param,
             alt,
             key_profile: None,
+            fired: None,
+        }
+    }
+
+    /// 设置「签名已生成、即将发出」回调，返回新 ctx（**opt-in**）。
+    ///
+    /// 典型用途：策略侧要「第一时间」知道本次发送到底持有哪些签名，好让链上监听只认领
+    /// 自己发出去的交易（见 [`FiredHook`] 与 pumpswap-snipe 的 `CreateIpfsSellSession`）。
+    /// 不设（默认）时整条发送链路与加这个字段之前逐字一致。
+    pub fn with_fired(mut self, hook: FiredHook) -> Self {
+        self.fired = Some(hook);
+        self
+    }
+
+    /// 本次 build 出的签名已就绪 —— 通知回调（没设就是空操作）。
+    #[inline]
+    pub fn notify_fired(&self, sig: Signature) {
+        if let Some(hook) = &self.fired {
+            hook(sig);
         }
     }
 
@@ -81,6 +119,7 @@ impl SendContext {
             payer,
             alt: Arc::new(alt),
             key_profile: None,
+            fired: None,
         }
     }
 
@@ -105,6 +144,7 @@ impl SendContext {
             payer,
             alt: Arc::new(alt),
             key_profile: None,
+            fired: None,
         })
     }
 
@@ -161,6 +201,29 @@ mod tests {
             key: Pubkey::new_unique(),
             addresses: (0..n).map(|_| Pubkey::new_unique()).collect(),
         }
+    }
+
+    /// 签名回调是 **opt-in**：不设时 `notify_fired` 是空操作（老行为逐字不变）；
+    /// 设了就把每一笔 build 出来的签名都吐出去（全平台广播会有多个）。
+    #[test]
+    fn fired_hook_is_opt_in_and_fans_out() {
+        use std::sync::atomic::{AtomicUsize, Ordering as Ao};
+
+        let payer = Arc::new(Keypair::new());
+        let bogus = Signature::from([3u8; 64]);
+        let ctx = SendContext::new(payer, HashParam::Blockhash(Hash::default()), Arc::new(vec![]));
+
+        // 没设回调：直接调用不 panic、不改变任何状态
+        ctx.notify_fired(bogus);
+
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = Arc::clone(&n);
+        let ctx = ctx.with_fired(Arc::new(move |_sig: Signature| {
+            n2.fetch_add(1, Ao::SeqCst);
+        }));
+        ctx.notify_fired(Signature::default());
+        ctx.notify_fired(bogus);
+        assert_eq!(n.load(Ao::SeqCst), 2, "每笔签名都要回调一次");
     }
 
     #[test]

@@ -35,6 +35,8 @@ pub fn fire_client<C>(
     hash_param: &HashParam,
     cu: &(Option<u32>, Option<u64>),
     alt: &Arc<Vec<AddressLookupTableAccount>>,
+    // 可选：签名已就绪回调（V0 单笔路径也要报，见 `crate::FiredHook`）
+    fired: Option<&crate::FiredHook>,
     memo: Option<&str>,
     sigs: &mut HashSet<Signature>,
 ) where
@@ -76,6 +78,9 @@ pub fn fire_client<C>(
 
     // ② 借用已释放，可以 clone Arc
     sigs.insert(sig);
+    if let Some(hook) = fired {
+        hook(sig);
+    }
     log::info!(
         "[fire] 🚀 {} slot={:?} region_hint={:?} tip={:?} cu={:?} gas_lamports={:?} sig={} build={:?} warm={}",
         client,
@@ -170,6 +175,7 @@ pub fn fire_v1_client<C>(
 
     // ② 借用已释放，可以 clone Arc
     sigs.insert(sig);
+    ctx.notify_fired(sig);
     log::info!(
         "[fire-v1] 🚀 {} slot={:?} region_hint={:?} tip={:?} config={:?} sig={} build={:?} warm={}",
         client,

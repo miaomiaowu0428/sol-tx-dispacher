@@ -44,7 +44,7 @@ pub use region_plan::{
 };
 pub use region_pool::{RegionPool, SEND_REGION, with_region};
 pub use bundle::{MultiBundleError, MultiBundleErrorV1, MultiBundleSender, MultiBundleSenderV1};
-pub use context::{SendContext, merge_alts};
+pub use context::{FiredHook, SendContext, merge_alts};
 pub use tip_window::{TipWindowError, TipWindowOutcome, TipWindowPlan};
 
 use fifo::FIFO_LEADERS;
@@ -1099,7 +1099,7 @@ impl<O: SlotOracle> TxDispacher<O> {
         // 同步 fire-and-forget 路径没有 async scope，用 sync_scope 把 key profile 带进去。
         sync_scoped_by_ctx(ctx, || {
             let mut sigs = hashbrown::HashSet::new();
-            fire::fire_client(client, ixs, &ctx.payer, None, &ctx.hash_param, &cu, &ctx.alt, None, &mut sigs);
+            fire::fire_client(client, ixs, &ctx.payer, None, &ctx.hash_param, &cu, &ctx.alt, ctx.fired.as_ref(), None, &mut sigs);
             sigs.into_iter().next()
         })
     }

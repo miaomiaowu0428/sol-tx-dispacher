@@ -208,7 +208,7 @@ async fn harmonic_mode<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt,
+                    &ctx.alt, ctx.fired.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -256,7 +256,7 @@ async fn harmonic_mode<O: SlotOracle>(
                 None,
                 &ctx.hash_param,
                 &harmonic_cu,
-                &ctx.alt,
+                &ctx.alt, ctx.fired.as_ref(),
                 Some(&*MEMO_TAG),
                 &mut sigs,
             );
@@ -361,7 +361,7 @@ async fn jito_mode<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt,
+                    &ctx.alt, ctx.fired.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -440,7 +440,7 @@ async fn fallback_mode<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu,
-                    &ctx.alt,
+                    &ctx.alt, ctx.fired.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -461,7 +461,7 @@ async fn fallback_mode<O: SlotOracle>(
                     t1,
                     &ctx.hash_param,
                     &cu,
-                    &ctx.alt,
+                    &ctx.alt, ctx.fired.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -472,7 +472,7 @@ async fn fallback_mode<O: SlotOracle>(
                     t2,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt,
+                    &ctx.alt, ctx.fired.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -492,7 +492,7 @@ async fn fallback_mode<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt,
+                    &ctx.alt, ctx.fired.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -660,7 +660,7 @@ async fn fallback_cost_mode<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu,
-                    &ctx.alt,
+                    &ctx.alt, ctx.fired.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -686,7 +686,7 @@ async fn fallback_cost_mode<O: SlotOracle>(
                     t1,
                     &ctx.hash_param,
                     &cu,
-                    &ctx.alt,
+                    &ctx.alt, ctx.fired.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -697,7 +697,7 @@ async fn fallback_cost_mode<O: SlotOracle>(
                     t2,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt,
+                    &ctx.alt, ctx.fired.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -717,7 +717,7 @@ async fn fallback_cost_mode<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt,
+                    &ctx.alt, ctx.fired.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -816,7 +816,7 @@ pub(crate) async fn dispatch_cheap<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu,
-                    &ctx.alt,
+                    &ctx.alt, ctx.fired.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -890,7 +890,7 @@ async fn tip_only_auto<O: SlotOracle>(
             tip,
             &ctx.hash_param,
             &(Some(cu_limit), Some(cu_price)),
-            &ctx.alt,
+            &ctx.alt, ctx.fired.as_ref(),
             Some(&*MEMO_TAG),
             &mut sigs,
         );
@@ -980,6 +980,7 @@ async fn fire_all_parallel(
                 let alt = ctx.alt.clone();
                 let memo = memo.clone();
                 let sigs = sigs_shared.clone();
+                let fired = ctx.fired.clone();
                 let region = crate::region_pool::current_region();
                 let slot = crate::region_pool::current_slot();
                 let gas_lamports = crate::fire::v0_gas_lamports(cu);
@@ -1006,6 +1007,9 @@ async fn fire_all_parallel(
                                 sig
                             );
                             sigs.lock().unwrap().push(sig);
+                            if let Some(hook) = &fired {
+                                hook(sig);
+                            }
                             let sender = Arc::clone(&c);
                             let key_profile_for_send = key_profile.clone();
                             tokio::spawn(async move {
@@ -1133,7 +1137,7 @@ async fn tip_only_harmonic<O: SlotOracle>(
                 None,
                 &ctx.hash_param,
                 &harmonic_cu,
-                &ctx.alt,
+                &ctx.alt, ctx.fired.as_ref(),
                 Some(&*MEMO_TAG),
                 &mut sigs,
             );
@@ -1191,7 +1195,7 @@ async fn tip_only_jito<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt,
+                    &ctx.alt, ctx.fired.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -2010,6 +2014,7 @@ async fn fire_all_parallel_v1(
                 let config = config;
                 let memo = memo.clone();
                 let sigs = sigs_shared.clone();
+                let fired = ctx.fired.clone();
                 let region = crate::region_pool::current_region();
                 let slot = crate::region_pool::current_slot();
                 let key_profile = crate::channel_pool::current_key_profile();
@@ -2032,6 +2037,9 @@ async fn fire_all_parallel_v1(
                                 sig
                             );
                             sigs.lock().unwrap().push(sig);
+                            if let Some(hook) = &fired {
+                                hook(sig);
+                            }
                             let sender = Arc::clone(&c);
                             let key_profile_for_send = key_profile.clone();
                             tokio::spawn(async move {
