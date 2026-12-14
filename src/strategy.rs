@@ -1290,19 +1290,16 @@ pub(crate) async fn dispatch_v1<O: SlotOracle>(
     // 保底 gas（`SpendMode::FixedTip.gas`）—— **只在 Fallback 的 tip 竞价腿落地**，
     // 其余 mode 一律忽略（见 `SpendMode::FixedTip` 的文档）。
     tip_leg_gas: Option<u64>,
+    memo: Option<&'static str>,
     timeout_secs: u64,
 ) -> anyhow::Result<(Signature, TransactionFormat)> {
     let result = match route {
-        SendRoute::Harmonic => harmonic_mode_v1(d, ixs, ctx, tip_strategy, config, timeout_secs).await,
-        SendRoute::Jito => jito_mode_v1(d, ixs, ctx, tip_strategy, config, timeout_secs).await,
-        SendRoute::Fallback => {
-            fallback_mode_v1(d, ixs, ctx, tip_strategy, config, tip_leg_gas, timeout_secs, false).await
-        }
+        SendRoute::Harmonic => harmonic_mode_v1(d, ixs, ctx, tip_strategy, config, memo, timeout_secs).await,
+        SendRoute::Jito => jito_mode_v1(d, ixs, ctx, tip_strategy, config, memo, timeout_secs).await,
+        SendRoute::Fallback => fallback_mode_v1(d, ixs, ctx, tip_strategy, config, tip_leg_gas, memo, timeout_secs, false).await,
         // P2pTurbo = Fallback 全平台广播 + 追加 Syncro 通道
-        SendRoute::P2pTurbo => {
-            fallback_mode_v1(d, ixs, ctx, tip_strategy, config, tip_leg_gas, timeout_secs, true).await
-        }
-        SendRoute::TipOnly => tip_only_auto_v1(d, ixs, ctx, tip_strategy, config, timeout_secs).await,
+        SendRoute::P2pTurbo => fallback_mode_v1(d, ixs, ctx, tip_strategy, config, tip_leg_gas, memo, timeout_secs, true).await,
+        SendRoute::TipOnly => tip_only_auto_v1(d, ixs, ctx, tip_strategy, config, memo, timeout_secs).await,
     };
     result.map_err(|e| anyhow::Error::from(e).context("send_v1 failed"))
 }
@@ -1331,16 +1328,17 @@ pub(crate) async fn dispatch_with_cost_v1<O: SlotOracle>(
     ctx: &SendContext,
     route: SendRoute,
     config: CostTxConfig,
+    memo: Option<&'static str>,
     timeout_secs: u64,
 ) -> anyhow::Result<(Signature, TransactionFormat)> {
     let result = match route {
-        SendRoute::Harmonic => harmonic_cost_mode_v1(d, ixs, ctx, config, timeout_secs).await,
-        SendRoute::Jito => jito_cost_mode_v1(d, ixs, ctx, config, timeout_secs).await,
-        SendRoute::TipOnly => tip_only_cost_mode_v1(d, ixs, ctx, config, timeout_secs).await,
+        SendRoute::Harmonic => harmonic_cost_mode_v1(d, ixs, ctx, config, memo, timeout_secs).await,
+        SendRoute::Jito => jito_cost_mode_v1(d, ixs, ctx, config, memo, timeout_secs).await,
+        SendRoute::TipOnly => tip_only_cost_mode_v1(d, ixs, ctx, config, memo, timeout_secs).await,
         // Fallback 是**兜底**：路由没命中具体出块源时走这条，需要双发（with_price + 纯 tip）。
-        SendRoute::Fallback => fallback_cost_mode_v1(d, ixs, ctx, config, timeout_secs, false).await,
+        SendRoute::Fallback => fallback_cost_mode_v1(d, ixs, ctx, config, memo, timeout_secs, false).await,
         // P2pTurbo = Fallback cost 双发 + 追加 Syncro 通道
-        SendRoute::P2pTurbo => fallback_cost_mode_v1(d, ixs, ctx, config, timeout_secs, true).await,
+        SendRoute::P2pTurbo => fallback_cost_mode_v1(d, ixs, ctx, config, memo, timeout_secs, true).await,
     };
     result.map_err(|e| anyhow::Error::from(e).context("send_with_cost_v1 failed"))
 }
@@ -1357,6 +1355,7 @@ async fn harmonic_mode_v1<O: SlotOracle>(
     ctx: &SendContext,
     tip_strategy: Option<TipStrategy>,
     config: V1TxConfig,
+    memo: Option<&'static str>,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
@@ -1389,7 +1388,7 @@ async fn harmonic_mode_v1<O: SlotOracle>(
                     ctx,
                     tip,
                     cfg_no_price,
-                    Some(&*MEMO_TAG),
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
                     &mut sigs,
                 );
             }
@@ -1414,7 +1413,7 @@ async fn harmonic_mode_v1<O: SlotOracle>(
         };
         // tip=None，uses_tip_transfer()=false 保证不生成 SOL 转账指令
         for i in 0..HARMONIC_FIRE_TIMES {
-            fire_v1_client(c, ixs, ctx, None, harmonic_cfg, Some(&*MEMO_TAG), &mut sigs);
+            fire_v1_client(c, ixs, ctx, None, harmonic_cfg, Some(memo.unwrap_or(&*MEMO_TAG)), &mut sigs);
             if i + 1 < HARMONIC_FIRE_TIMES {
                 log::debug!("[harmonic_mode_v1] 第 {}/{} 遍投递", i + 1, HARMONIC_FIRE_TIMES);
             }
@@ -1472,6 +1471,7 @@ async fn jito_mode_v1<O: SlotOracle>(
     ctx: &SendContext,
     tip_strategy: Option<TipStrategy>,
     config: V1TxConfig,
+    memo: Option<&'static str>,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
@@ -1497,7 +1497,7 @@ async fn jito_mode_v1<O: SlotOracle>(
                     ctx,
                     tip,
                     cfg_no_price,
-                    Some(&*MEMO_TAG),
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
                     &mut sigs,
                 );
             }
@@ -1536,6 +1536,7 @@ async fn fallback_mode_v1<O: SlotOracle>(
     tip_strategy: Option<TipStrategy>,
     config: V1TxConfig,
     tip_leg_gas: Option<u64>,
+    memo: Option<&'static str>,
     timeout_secs: u64,
     // 是否追加 P2P.org Syncro 通道（`SendRoute::P2pTurbo` 时为 true）
     add_syncro: bool,
@@ -1578,7 +1579,7 @@ async fn fallback_mode_v1<O: SlotOracle>(
                     ctx,
                     tip,
                     cfg_with_price,
-                    Some(&*MEMO_TAG),
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
                     &mut sigs,
                 );
             }
@@ -1597,7 +1598,7 @@ async fn fallback_mode_v1<O: SlotOracle>(
                     ctx,
                     t1,
                     cfg_with_price,
-                    Some(&*MEMO_TAG),
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
                     &mut sigs,
                 );
                 fire_v1_client(
@@ -1606,7 +1607,7 @@ async fn fallback_mode_v1<O: SlotOracle>(
                     ctx,
                     t2,
                     cfg_tip_leg,
-                    Some(&*MEMO_TAG),
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
                     &mut sigs,
                 );
             }
@@ -1624,7 +1625,7 @@ async fn fallback_mode_v1<O: SlotOracle>(
                     ctx,
                     tip,
                     cfg_no_price,
-                    Some(&*MEMO_TAG),
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
                     &mut sigs,
                 );
             }
@@ -1739,6 +1740,7 @@ async fn harmonic_cost_mode_v1<O: SlotOracle>(
     ixs: &[Instruction],
     ctx: &SendContext,
     config: CostTxConfig,
+    memo: Option<&'static str>,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     // cost 落地到 tip 通道（FireBlock 等平台靠 SOL tip）；Harmonic 内部会把它转 priority_fee
@@ -1748,6 +1750,7 @@ async fn harmonic_cost_mode_v1<O: SlotOracle>(
         ctx,
         Some(TipStrategy::Absolute(config.cost)),
         config.as_tip_channel_config(),
+        memo,
         timeout_secs,
     )
     .await
@@ -1763,6 +1766,7 @@ async fn jito_cost_mode_v1<O: SlotOracle>(
     ixs: &[Instruction],
     ctx: &SendContext,
     config: CostTxConfig,
+    memo: Option<&'static str>,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     jito_mode_v1(
@@ -1771,6 +1775,7 @@ async fn jito_cost_mode_v1<O: SlotOracle>(
         ctx,
         Some(TipStrategy::Absolute(config.cost)),
         config.as_tip_channel_config(),
+        memo,
         timeout_secs,
     )
     .await
@@ -1787,6 +1792,7 @@ async fn tip_only_cost_mode_v1<O: SlotOracle>(
     ixs: &[Instruction],
     ctx: &SendContext,
     config: CostTxConfig,
+    memo: Option<&'static str>,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     tip_only_auto_v1(
@@ -1795,6 +1801,7 @@ async fn tip_only_cost_mode_v1<O: SlotOracle>(
         ctx,
         Some(TipStrategy::Absolute(config.cost)),
         config.as_tip_channel_config(),
+        memo,
         timeout_secs,
     )
     .await
@@ -1818,6 +1825,7 @@ async fn fallback_cost_mode_v1<O: SlotOracle>(
     ixs: &[Instruction],
     ctx: &SendContext,
     config: CostTxConfig,
+    memo: Option<&'static str>,
     timeout_secs: u64,
     // 是否追加 P2P.org Syncro 通道（`SendRoute::P2pTurbo` 时为 true）
     add_syncro: bool,
@@ -1839,7 +1847,15 @@ async fn fallback_cost_mode_v1<O: SlotOracle>(
             if let Some(c) = &$client_opt {
                 let min = c.as_ref().get_min_tip_amount();
                 let tip = opt_tip(with_price_tip, min);
-                fire_v1_client(c, ixs, ctx, tip, cfg_with_price, Some(&*MEMO_TAG), &mut sigs);
+                fire_v1_client(
+                    c,
+                    ixs,
+                    ctx,
+                    tip,
+                    cfg_with_price,
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
+                    &mut sigs,
+                );
             }
         };
     }
@@ -1855,8 +1871,24 @@ async fn fallback_cost_mode_v1<O: SlotOracle>(
                 let min = c.as_ref().get_min_tip_amount();
                 let t1 = opt_tip($tip1, min);
                 let t2 = opt_tip($tip2, min);
-                fire_v1_client(c, ixs, ctx, t1, cfg_with_price, Some(&*MEMO_TAG), &mut sigs);
-                fire_v1_client(c, ixs, ctx, t2, cfg_no_price, Some(&*MEMO_TAG), &mut sigs);
+                fire_v1_client(
+                    c,
+                    ixs,
+                    ctx,
+                    t1,
+                    cfg_with_price,
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
+                    &mut sigs,
+                );
+                fire_v1_client(
+                    c,
+                    ixs,
+                    ctx,
+                    t2,
+                    cfg_no_price,
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
+                    &mut sigs,
+                );
             }
         };
     }
@@ -1866,7 +1898,15 @@ async fn fallback_cost_mode_v1<O: SlotOracle>(
             if let Some(c) = &$client_opt {
                 let min = c.as_ref().get_min_tip_amount();
                 let tip = opt_tip(no_price_tip, min);
-                fire_v1_client(c, ixs, ctx, tip, cfg_no_price, Some(&*MEMO_TAG), &mut sigs);
+                fire_v1_client(
+                    c,
+                    ixs,
+                    ctx,
+                    tip,
+                    cfg_no_price,
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
+                    &mut sigs,
+                );
             }
         };
     }
@@ -1938,6 +1978,7 @@ async fn tip_only_auto_v1<O: SlotOracle>(
     ctx: &SendContext,
     tip_strategy: Option<TipStrategy>,
     config: V1TxConfig,
+    memo: Option<&'static str>,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
@@ -1959,18 +2000,20 @@ async fn tip_only_auto_v1<O: SlotOracle>(
     #[cfg(feature = "helius")]
     if let Some(c) = &d.helius_max {
         let tip = Some(tip_only_tip(tip_strategy, c.as_ref().get_min_tip_amount()));
-        fire_v1_client(
-            c,
-            ixs,
-            ctx,
-            tip,
-            cfg,
-            Some(&*MEMO_TAG),
-            &mut sigs,
-        );
+        fire_v1_client(c, ixs, ctx, tip, cfg, Some(memo.unwrap_or(&*MEMO_TAG)), &mut sigs);
     }
 
-    fire_all_parallel_v1(d, ixs, ctx, tip_strategy, cfg, Some(MEMO_TAG.to_string()), false, &mut sigs).await;
+    fire_all_parallel_v1(
+        d,
+        ixs,
+        ctx,
+        tip_strategy,
+        cfg,
+        Some(memo.unwrap_or(&*MEMO_TAG).to_string()),
+        false,
+        &mut sigs,
+    )
+    .await;
     confirm_tx(rx, sigs, timeout_secs).await
 }
 

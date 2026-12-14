@@ -353,6 +353,8 @@ impl SpendMode {
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct SpendConfig {
+    /// 覆盖 send_v1 的 memo；None 保留通用标签。
+    pub memo: Option<&'static str>,
     /// 竞价模式。
     pub mode: SpendMode,
     /// compute units 上限。
@@ -370,9 +372,16 @@ pub struct SpendConfig {
 }
 
 impl SpendConfig {
+    /// 为本次发送指定静态 memo（不包含 mint）。
+    pub const fn with_memo(mut self, memo: &'static str) -> Self {
+        self.memo = Some(memo);
+        self
+    }
+
     /// 通用构造。
     pub fn new(mode: SpendMode, cu_limit: u32) -> Self {
         Self {
+            memo: None,
             mode,
             cu_limit,
             loaded_accounts_data_size_limit: None,
@@ -1451,6 +1460,7 @@ impl<O: SlotOracle> TxDispacher<O> {
                             tip_strategy,
                             cfg.as_tip_config(),
                             if plan.fifo { None } else { tip_leg_gas },
+                            cfg.memo,
                             confirm_timeout_secs,
                         ),
                     ),
@@ -1466,7 +1476,7 @@ impl<O: SlotOracle> TxDispacher<O> {
                     cfg.tip_rate,
                     confirm_timeout_secs
                 );
-                self.send_with_cost_v1(ixs, ctx, plan, cfg.as_cost_tx_config(), confirm_timeout_secs)
+                self.send_with_cost_v1(ixs, ctx, plan, cfg.as_cost_tx_config(), cfg.memo, confirm_timeout_secs)
                     .await
             }
         }
@@ -1484,6 +1494,7 @@ impl<O: SlotOracle> TxDispacher<O> {
         ctx: &SendContext,
         plan: SendPlan,
         config: CostTxConfig,
+        memo: Option<&'static str>,
         confirm_timeout_secs: u64,
     ) -> Result<(solana_sdk::signature::Signature, grpc_client::TransactionFormat), TxConfirmError> {
         // FIFO leader：不参与竞价，cost 不生效（priority_fee=None 且不给 tip）
@@ -1505,6 +1516,7 @@ impl<O: SlotOracle> TxDispacher<O> {
                             ..Default::default()
                         },
                         None, // 保底 gas：FIFO 下不给
+                        memo,
                         confirm_timeout_secs,
                     ),
                 ),
@@ -1514,7 +1526,10 @@ impl<O: SlotOracle> TxDispacher<O> {
         }
         scoped_by_ctx(
             ctx,
-            with_plan_ctx(&plan, strategy::dispatch_with_cost_v1(self, ixs, ctx, plan.route, config, confirm_timeout_secs)),
+            with_plan_ctx(
+                &plan,
+                strategy::dispatch_with_cost_v1(self, ixs, ctx, plan.route, config, memo, confirm_timeout_secs),
+            ),
         )
         .await
         .map_err(into_tx_confirm_err)
@@ -2164,6 +2179,23 @@ mod tests {
 
         let cost = SpendConfig::cost(1_000_000, 135_000);
         assert!(cost.as_tip_strategy().is_none());
+    }
+
+    #[test]
+    fn spend_memo_is_optional_and_copy() {
+        for cfg in [
+            SpendConfig::fixed_tip(Some(1), None, 100_000),
+            SpendConfig::tip(1, 100_000),
+            SpendConfig::no_tip(100_000),
+            SpendConfig::cost(1, 100_000),
+        ] {
+            assert_eq!(cfg.memo, None);
+            let tagged = cfg.with_memo("test-follow");
+            let copied = tagged;
+            assert_eq!(tagged.memo, Some("test-follow"));
+            assert_eq!(copied.memo, tagged.memo);
+            assert_eq!(cfg.memo, None);
+        }
     }
 
     // ── 调用格式展示（不实际发送，只演示 API 形状）─────────────────────────
