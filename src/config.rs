@@ -137,6 +137,9 @@ fn pooled_channels<T>(
     let mut channels = ChannelPool::new(RegionPool::build(profile, |r| make(&key, r)));
     for p in key_profiles {
         if let Some(alt) = env_key(&profile_env(base_env, p)) {
+            // 「我到底享受到没有」的唯一可靠证据：每个平台各打一行。
+            // `TX_KEY_PROFILES` 少写一个名字时这里就不会出现 —— 正是静默回退的现场。
+            log::info!("[TxDispacher] {base_env}: key profile {} 已启用（独立 key）", p.as_str());
             channels.insert_alt(p.clone(), RegionPool::build(profile, |r| make(&alt, r)));
         }
     }
@@ -170,7 +173,10 @@ where
             continue;
         };
         match init(alt).await {
-            Ok(c) => channels.insert_alt(p.clone(), RegionPool::single(own, c)),
+            Ok(c) => {
+                log::info!("[TxDispacher] {base_env}: key profile {} 已启用（独立 key）", p.as_str());
+                channels.insert_alt(p.clone(), RegionPool::single(own, c))
+            }
             Err(e) => log::warn!(
                 "[TxDispacher] key profile {} 的 {base_env} 初始化失败，跳过该 profile: {e}",
                 p

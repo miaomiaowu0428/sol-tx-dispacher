@@ -849,7 +849,7 @@ pub(crate) async fn dispatch_cheap<O: SlotOracle>(
 
     confirm_tx(rx, sigs, timeout_secs)
         .await
-        .map_err(|e| anyhow::anyhow!("send_cheap failed: {}", e))
+        .map_err(anyhow::Error::new)
 }
 
 // ── tip_only_auto ────────────────────────────────────────────────────────
@@ -1162,7 +1162,7 @@ async fn tip_only_harmonic<O: SlotOracle>(
     .await;
     confirm_tx(rx, sigs, timeout_secs)
         .await
-        .map_err(|e| anyhow::anyhow!("send_tip_only(harmonic) failed: {}", e))
+        .map_err(anyhow::Error::new)
 }
 
 /// Jito 出块：只发 tip-capable 平台（Jito/QUIC/FlashBlock 等）。
@@ -1224,7 +1224,7 @@ async fn tip_only_jito<O: SlotOracle>(
 
     confirm_tx(rx, sigs, timeout_secs)
         .await
-        .map_err(|e| anyhow::anyhow!("send_tip_only(jito) failed: {}", e))
+        .map_err(anyhow::Error::new)
 }
 
 /// Fallback：全平台 tip-only 一发。
@@ -1256,7 +1256,7 @@ async fn tip_only_fallback<O: SlotOracle>(
     .await;
     confirm_tx(rx, sigs, timeout_secs)
         .await
-        .map_err(|e| anyhow::anyhow!("send_tip_only(fallback) failed: {}", e))
+        .map_err(anyhow::Error::new)
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -2226,7 +2226,7 @@ pub(crate) async fn dispatch_cheap_v1<O: SlotOracle>(
 
     confirm_tx(rx, sigs, timeout_secs)
         .await
-        .map_err(|e| anyhow::anyhow!("send_cheap_v1 failed: {}", e))
+        .map_err(anyhow::Error::new)
 }
 
 #[cfg(test)]
