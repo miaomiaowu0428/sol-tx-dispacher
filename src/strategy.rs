@@ -2075,15 +2075,20 @@ async fn fire_all_parallel_v1(
                 let region = crate::region_pool::current_region();
                 let slot = crate::region_pool::current_slot();
                 let key_profile = crate::channel_pool::current_key_profile();
+                let trace = ctx.trace.clone();
                 handles.push(tokio::spawn(crate::channel_pool::with_optional_key_profile(
                     key_profile.clone(),
                     async move {
                         let memo_ref: Option<&str> = memo.as_deref();
                         let memo_vec: Option<Vec<&str>> = memo_ref.map(|m| vec![m]);
+                        let trace_build_start = trace.as_ref().map(|t| t.clock().now());
                         match c.build_v1_tx(&ixs, &payer, &tip, &hash_param, config, memo_vec) {
                             Ok(env) => {
                                 let sig = env.sig();
                                 let tx = env.inner_tx().clone();
+                                if let (Some(trace), Some(start)) = (&trace, trace_build_start) {
+                                    trace.record_build(sig, trace.clock().now().saturating_sub(start));
+                                }
                                 log::info!(
                                     "[par-v1] 🚀 {} slot={:?} region_hint={:?} tip={:?} config={:?} sig={}",
                                     c,
@@ -2100,9 +2105,32 @@ async fn fire_all_parallel_v1(
                                 let sender = Arc::clone(&c);
                                 let key_profile_for_send = key_profile.clone();
                                 tokio::spawn(async move {
-                                    let res =
-                                        crate::channel_pool::with_send_scope(region, key_profile_for_send, sender.send_tx(&tx))
-                                            .await;
+                                    let send_t0 = std::time::Instant::now();
+                                    let send_clock_start = trace.as_ref().map(|t| t.clock().now());
+                                    let timing_hook = trace.as_ref().map(|trace| {
+                                        let trace = trace.clone();
+                                        std::sync::Arc::new(move |elapsed: std::time::Duration| {
+                                            trace.record_send(sig, elapsed)
+                                        })
+                                            as sol_tx_send::http_timing::SendTimingHook
+                                    });
+                                    let send_fut = crate::channel_pool::with_send_scope(
+                                        region,
+                                        key_profile_for_send,
+                                        sender.send_tx(&tx),
+                                    );
+                                    let res = match timing_hook {
+                                        Some(hook) => {
+                                            sol_tx_send::http_timing::with_send_timing_hook(Some(hook), send_fut).await
+                                        }
+                                        None => send_fut.await,
+                                    };
+                                    if let Some(trace) = &trace {
+                                        let fallback = send_clock_start
+                                            .map(|start| trace.clock().now().saturating_sub(start))
+                                            .unwrap_or_else(|| send_t0.elapsed());
+                                        trace.record_send_if_absent(sig, fallback);
+                                    }
                                     if let Err(e) = res {
                                         log::error!(
                                             "[par-v1] {} send failed: {} (slot={:?} region_hint={:?} tip={:?} sig={})",
