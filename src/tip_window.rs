@@ -832,6 +832,7 @@ pub(crate) async fn run_with_clients(
                     }
                     if let Some(trace) = &ctx.trace {
                         trace.record_cu_limit(sig, plan.cu_limit);
+                        trace.record_platform(sig, c.display.clone());
                     }
                     // 每一轮/每个平台都是**不同的交易（不同签名）**，逐个上报给调用方，
                     // 它才能精确认领自己发出去的这笔。

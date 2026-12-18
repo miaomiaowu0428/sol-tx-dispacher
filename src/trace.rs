@@ -143,6 +143,8 @@ pub struct SigTiming {
     pub build: Option<Duration>,
     pub send: Option<Duration>,
     pub send_finished_at: Option<Duration>,
+    /// 构建/发送这笔签名对应的平台名（用于区分不同通道的 send 耗时）。
+    pub platform: Option<String>,
     /// 本次交易设置的计算单元上限。
     pub cu_limit: Option<u32>,
     /// 链上确认回来的总 CU 消耗（失败交易也可能有）。
@@ -251,6 +253,12 @@ impl SendTrace {
         map.entry(sig).or_default().build = Some(elapsed);
     }
 
+    /// 记录这笔签名对应的发送平台。
+    pub fn record_platform(&self, sig: Signature, platform: impl Into<String>) {
+        let mut map = self.0.per_sig.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(sig).or_default().platform = Some(platform.into());
+    }
+
     /// 记录这笔交易实际设置的计算单元上限。
     pub fn record_cu_limit(&self, sig: Signature, cu_limit: u32) {
         let mut map = self.0.per_sig.lock().unwrap_or_else(|e| e.into_inner());
@@ -318,6 +326,7 @@ impl SendTrace {
             build: timing.build,
             send: timing.send,
             send_source: timing.send_source,
+            platform: timing.platform,
             cu_limit: timing.cu_limit,
             cu_consumed: timing.cu_consumed,
             result_at,
@@ -362,6 +371,8 @@ pub struct BuyTiming {
     pub send: Option<Duration>,
     /// send 耗时来自 HTTP body hook 还是兜底的整个 send_tx。
     pub send_source: Option<SendSource>,
+    /// 构建/发送这笔签名对应的平台名。
+    pub platform: Option<String>,
     /// 这笔交易的 compute_unit_limit 设置。
     pub cu_limit: Option<u32>,
     /// 链上确认回来的总 CU 消耗。

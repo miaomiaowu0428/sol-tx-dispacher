@@ -202,6 +202,9 @@ pub fn fire_v1_client<C>(
     if let (Some(trace), Some(limit)) = (&trace, config.compute_unit_limit) {
         trace.record_cu_limit(sig, limit);
     }
+    if let Some(trace) = &trace {
+        trace.record_platform(sig, client.to_string());
+    }
 
     // ② 借用已释放，可以 clone Arc
     sigs.insert(sig);
