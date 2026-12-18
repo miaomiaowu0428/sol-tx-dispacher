@@ -23,6 +23,15 @@ pub fn system_now() -> Duration {
     SYSTEM_ORIGIN.elapsed()
 }
 
+/// 在进程启动时主动初始化单调时钟起点。
+///
+/// 如果不先调用它，`SYSTEM_ORIGIN` 会拖到**第一条 trace 创建时**才初始化；
+/// 此时信号接收时刻早于 origin，`received_at()` 会饱和成 0，导致第一条
+/// 通知里的 `信号→触发` 变成几百 ns。启动期调一次即可避免。
+pub fn init_system_clock() {
+    let _ = *SYSTEM_ORIGIN;
+}
+
 /// 把 `Instant` 换算成同一个单调时钟口径的 `Duration`（早于起点时饱和为 0）。
 pub fn instant_to_system(t: Instant) -> Duration {
     if t >= *SYSTEM_ORIGIN {
