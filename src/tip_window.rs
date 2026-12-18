@@ -1077,11 +1077,11 @@ async fn pace_and_fire(
                 std::sync::Arc::new(move |ms: u64| trace.record_send_ms(sig, ms))
                     as sol_tx_send::http_timing::SendTimingHook
             });
-            let res = sol_tx_send::http_timing::with_send_timing_hook(
-                timing_hook,
-                with_send_scope(Some(region), kp, sender.send_tx(&tx)),
-            )
-            .await;
+            let send_fut = with_send_scope(Some(region), kp, sender.send_tx(&tx));
+            let res = match timing_hook {
+                Some(hook) => sol_tx_send::http_timing::with_send_timing_hook(Some(hook), send_fut).await,
+                None => send_fut.await,
+            };
             if let Some(trace) = &trace {
                 let fallback = send_clock_start
                     .map(|start| trace.clock().now_ms().saturating_sub(start))
