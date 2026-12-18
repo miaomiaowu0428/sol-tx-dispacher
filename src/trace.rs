@@ -143,12 +143,34 @@ pub struct SigTiming {
     pub build: Option<Duration>,
     pub send: Option<Duration>,
     pub send_finished_at: Option<Duration>,
+    /// send 耗时的来源：HTTP body 被取走（`http`）还是整个 `send_tx` 的兜底（`fallback`）。
+    pub send_source: Option<SendSource>,
+}
+
+/// 一次 send 耗时的计时来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendSource {
+    /// HTTP 请求 body 最后一帧被 hyper 取走；不等响应。
+    HttpBody,
+    /// 非 HTTP 通道，或没有触发 body hook：整个 `send_tx` future 的耗时。
+    Fallback,
+}
+
+impl std::fmt::Display for SendSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::HttpBody => "http",
+            Self::Fallback => "fallback",
+        })
+    }
 }
 
 struct TraceInner {
     meta: TraceMeta,
     clock: Arc<dyn Clock>,
     received_at: Duration,
+    /// trace 创建时刻（策略检查完成、进入买入准备/发送的时刻）。
+    trigger_at: Duration,
     sendapi_enter: OnceLock<Duration>,
     result_at: OnceLock<Duration>,
     landed_sig: Mutex<Option<Signature>>,
@@ -184,10 +206,12 @@ impl SendTrace {
 
     /// 使用自定义时钟（测试 / 离线环境）。
     pub fn new_with_clock(meta: TraceMeta, clock: Arc<dyn Clock>, received_at: Duration) -> Self {
+        let trigger_at = clock.now();
         Self(Arc::new(TraceInner {
             meta,
             clock,
             received_at,
+            trigger_at,
             sendapi_enter: OnceLock::new(),
             result_at: OnceLock::new(),
             landed_sig: Mutex::new(None),
@@ -231,6 +255,7 @@ impl SendTrace {
         let entry = map.entry(sig).or_default();
         entry.send = Some(elapsed);
         entry.send_finished_at = Some(finished);
+        entry.send_source = Some(SendSource::HttpBody);
     }
 
     /// 只在尚无 send 计时时写入（非 HTTP 通道的兜底耗时）。
@@ -241,6 +266,7 @@ impl SendTrace {
         if entry.send.is_none() {
             entry.send = Some(elapsed);
             entry.send_finished_at = Some(finished);
+            entry.send_source = Some(SendSource::Fallback);
         }
     }
 
@@ -266,10 +292,14 @@ impl SendTrace {
         let result_at = self.0.result_at.get().copied();
         BuyTiming {
             signal_received_at: self.0.received_at,
+            trigger_at: self.0.trigger_at,
             sendapi_enter,
+            receive_to_trigger: Some(self.0.trigger_at.saturating_sub(self.0.received_at)),
+            trigger_to_sendapi: sendapi_enter.map(|enter| enter.saturating_sub(self.0.trigger_at)),
             receive_to_sendapi: sendapi_enter.map(|enter| enter.saturating_sub(self.0.received_at)),
             build: timing.build,
             send: timing.send,
+            send_source: timing.send_source,
             result_at,
             confirm: match (timing.send_finished_at, result_at) {
                 (Some(finished), Some(result)) => Some(result.saturating_sub(finished)),
@@ -297,13 +327,21 @@ impl SendTrace {
 #[derive(Clone, Debug, Default)]
 pub struct BuyTiming {
     pub signal_received_at: Duration,
+    /// trace 创建时刻（策略条件检查完成、买入准备开始附近）。
+    pub trigger_at: Duration,
     pub sendapi_enter: Option<Duration>,
+    /// 信号接收 → trace 创建（包含解码/排队/策略检查）。
+    pub receive_to_trigger: Option<Duration>,
+    /// trace 创建 → 调用 sendapi（买入准备、建指令、上下文等）。
+    pub trigger_to_sendapi: Option<Duration>,
     /// 信号接收 → 调用 sendapi
     pub receive_to_sendapi: Option<Duration>,
     /// build / 签名耗时
     pub build: Option<Duration>,
     /// 真正发送耗时（HTTP body 被取走 / 非 HTTP 的 send_tx 调用）
     pub send: Option<Duration>,
+    /// send 耗时来自 HTTP body hook 还是兜底的整个 send_tx。
+    pub send_source: Option<SendSource>,
     /// sendapi 返回结果时刻
     pub result_at: Option<Duration>,
     /// 发送完成 → 确认结果
