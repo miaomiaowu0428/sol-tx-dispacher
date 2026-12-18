@@ -52,7 +52,7 @@ pub fn fire_client<C>(
     let cu_params = *cu;
     let gas_lamports = v0_gas_lamports(cu_params);
     let trace = trace.cloned();
-    let trace_build_start = trace.as_ref().map(|t| t.clock().now_ms());
+    let trace_build_start = trace.as_ref().map(|t| t.clock().now());
     let build_t0 = std::time::Instant::now();
     let (sig, tx) = {
         let memo_vec: Option<Vec<&str>> = memo.map(|m| vec![m]);
@@ -79,7 +79,7 @@ pub fn fire_client<C>(
     };
     let build_elapsed = build_t0.elapsed();
     if let (Some(trace), Some(start)) = (&trace, trace_build_start) {
-        trace.record_build_ms(sig, trace.clock().now_ms().saturating_sub(start));
+        trace.record_build(sig, trace.clock().now().saturating_sub(start));
     }
 
     // ② 借用已释放，可以 clone Arc
@@ -106,10 +106,10 @@ pub fn fire_client<C>(
     // `tokio::spawn` 继承，不重新 scope 的话 RegionPool 只会看到 None 并退回 own。
     tokio::spawn(async move {
         let send_t0 = std::time::Instant::now();
-        let send_clock_start = trace.as_ref().map(|t| t.clock().now_ms());
+        let send_clock_start = trace.as_ref().map(|t| t.clock().now());
         let timing_hook = trace.as_ref().map(|trace| {
             let trace = trace.clone();
-            std::sync::Arc::new(move |ms: u64| trace.record_send_ms(sig, ms))
+            std::sync::Arc::new(move |elapsed: std::time::Duration| trace.record_send(sig, elapsed))
                 as sol_tx_send::http_timing::SendTimingHook
         });
         let send_fut = crate::channel_pool::with_send_scope(region, key_profile, sender.send_tx(&tx));
@@ -119,9 +119,9 @@ pub fn fire_client<C>(
         };
         if let Some(trace) = &trace {
             let fallback = send_clock_start
-                .map(|start| trace.clock().now_ms().saturating_sub(start))
-                .unwrap_or_else(|| send_t0.elapsed().as_millis() as u64);
-            trace.record_send_ms_if_absent(sig, fallback);
+                .map(|start| trace.clock().now().saturating_sub(start))
+                .unwrap_or_else(|| send_t0.elapsed());
+            trace.record_send_if_absent(sig, fallback);
         }
         if let Err(e) = res {
             log::error!(
@@ -170,7 +170,7 @@ pub fn fire_v1_client<C>(
     let key_profile = crate::channel_pool::current_key_profile();
     let slot = crate::region_pool::current_slot();
     let trace = ctx.trace.clone();
-    let trace_build_start = trace.as_ref().map(|t| t.clock().now_ms());
+    let trace_build_start = trace.as_ref().map(|t| t.clock().now());
     let build_t0 = std::time::Instant::now();
     let (sig, tx) = {
         let memo_vec: Option<Vec<&str>> = memo.map(|m| vec![m]);
@@ -197,7 +197,7 @@ pub fn fire_v1_client<C>(
     };
     let build_elapsed = build_t0.elapsed();
     if let (Some(trace), Some(start)) = (&trace, trace_build_start) {
-        trace.record_build_ms(sig, trace.clock().now_ms().saturating_sub(start));
+        trace.record_build(sig, trace.clock().now().saturating_sub(start));
     }
 
     // ② 借用已释放，可以 clone Arc
@@ -219,10 +219,10 @@ pub fn fire_v1_client<C>(
     let platform = client.to_string();
     tokio::spawn(async move {
         let send_t0 = std::time::Instant::now();
-        let send_clock_start = trace.as_ref().map(|t| t.clock().now_ms());
+        let send_clock_start = trace.as_ref().map(|t| t.clock().now());
         let timing_hook = trace.as_ref().map(|trace| {
             let trace = trace.clone();
-            std::sync::Arc::new(move |ms: u64| trace.record_send_ms(sig, ms))
+            std::sync::Arc::new(move |elapsed: std::time::Duration| trace.record_send(sig, elapsed))
                 as sol_tx_send::http_timing::SendTimingHook
         });
         let send_fut = crate::channel_pool::with_send_scope(region, key_profile, sender.send_tx(&tx));
@@ -232,9 +232,9 @@ pub fn fire_v1_client<C>(
         };
         if let Some(trace) = &trace {
             let fallback = send_clock_start
-                .map(|start| trace.clock().now_ms().saturating_sub(start))
-                .unwrap_or_else(|| send_t0.elapsed().as_millis() as u64);
-            trace.record_send_ms_if_absent(sig, fallback);
+                .map(|start| trace.clock().now().saturating_sub(start))
+                .unwrap_or_else(|| send_t0.elapsed());
+            trace.record_send_if_absent(sig, fallback);
         }
         if let Err(e) = res {
             log::error!(

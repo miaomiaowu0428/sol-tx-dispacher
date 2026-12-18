@@ -820,12 +820,12 @@ pub(crate) async fn run_with_clients(
             }
             // 第 k 轮：tip = base + k（换签手段）
             let tip_in = c.tip_for_round(plan.cost, round);
-            let trace_build_start = ctx.trace.as_ref().map(|t| t.clock().now_ms());
+            let trace_build_start = ctx.trace.as_ref().map(|t| t.clock().now());
             match (c.build)(ixs, &ctx.payer, &tip_in, &ctx.hash_param, config, memo.clone()) {
                 Ok((sig, tx)) => {
                     built += 1;
                     if let (Some(trace), Some(start)) = (&ctx.trace, trace_build_start) {
-                        trace.record_build_ms(sig, trace.clock().now_ms().saturating_sub(start));
+                        trace.record_build(sig, trace.clock().now().saturating_sub(start));
                     }
                     // 每一轮/每个平台都是**不同的交易（不同签名）**，逐个上报给调用方，
                     // 它才能精确认领自己发出去的这笔。
@@ -1071,10 +1071,10 @@ async fn pace_and_fire(
         let trace = v.trace.clone();
         tokio::spawn(async move {
             let send_t0 = std::time::Instant::now();
-            let send_clock_start = trace.as_ref().map(|t| t.clock().now_ms());
+            let send_clock_start = trace.as_ref().map(|t| t.clock().now());
             let timing_hook = trace.as_ref().map(|trace| {
                 let trace = trace.clone();
-                std::sync::Arc::new(move |ms: u64| trace.record_send_ms(sig, ms))
+                std::sync::Arc::new(move |elapsed: std::time::Duration| trace.record_send(sig, elapsed))
                     as sol_tx_send::http_timing::SendTimingHook
             });
             let send_fut = with_send_scope(Some(region), kp, sender.send_tx(&tx));
@@ -1084,9 +1084,9 @@ async fn pace_and_fire(
             };
             if let Some(trace) = &trace {
                 let fallback = send_clock_start
-                    .map(|start| trace.clock().now_ms().saturating_sub(start))
-                    .unwrap_or_else(|| send_t0.elapsed().as_millis() as u64);
-                trace.record_send_ms_if_absent(sig, fallback);
+                    .map(|start| trace.clock().now().saturating_sub(start))
+                    .unwrap_or_else(|| send_t0.elapsed());
+                trace.record_send_if_absent(sig, fallback);
             }
             let at = t0.elapsed().as_secs_f64() * 1000.0;
             match res {

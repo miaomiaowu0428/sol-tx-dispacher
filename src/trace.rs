@@ -4,80 +4,94 @@
 //! 自己的位置打时间点，不改发送 API 的参数签名。时钟可注入：生产用单调系统时钟，
 //! 离线测试用 `ManualClock` 填入虚构时间。
 //!
+//! 所有耗时都保留原始 `Duration`，不做毫秒整数截断；展示时用 `{:?}`。
 //! 这里不依赖 `pumpswap-snipe` 或钉钉，只保存中性的发送事实。
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
 
-/// 进程级单调时钟起点。用于把不同 `Instant` 统一换算成毫秒数。
+/// 进程级单调时钟起点。用于把不同 `Instant` 统一换算成同一时间轴上的 `Duration`。
 static SYSTEM_ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// 当前进程单调时钟（毫秒，自进程内首次使用起算）。
-pub fn system_now_ms() -> u64 {
-    SYSTEM_ORIGIN.elapsed().as_millis() as u64
+/// 当前进程单调时钟（自进程内首次使用起算，保留原始精度）。
+pub fn system_now() -> Duration {
+    SYSTEM_ORIGIN.elapsed()
 }
 
-/// 把 `Instant` 换算成同一个单调时钟口径的毫秒（早于起点时饱和为 0）。
-pub fn instant_to_system_ms(t: Instant) -> u64 {
+/// 把 `Instant` 换算成同一个单调时钟口径的 `Duration`（早于起点时饱和为 0）。
+pub fn instant_to_system(t: Instant) -> Duration {
     if t >= *SYSTEM_ORIGIN {
-        t.duration_since(*SYSTEM_ORIGIN).as_millis() as u64
+        t.duration_since(*SYSTEM_ORIGIN)
     } else {
-        0
+        Duration::ZERO
     }
 }
 
-/// 由“当前时刻 + 信号已过去的时间”反推信号接收时刻（毫秒）。
-///
-/// 业务侧若只有 `ctx.now`（`Instant`）和 `ctx.now.elapsed()`，用这个函数即可
-/// 避免依赖进程起点的初始化时机。
-pub fn received_at_ms(since_receive: Duration) -> u64 {
-    system_now_ms().saturating_sub(since_receive.as_millis() as u64)
+/// 由“当前时刻 - 信号已过去的时间”反推信号接收时刻。
+pub fn received_at(since_receive: Duration) -> Duration {
+    system_now().saturating_sub(since_receive)
 }
 
 /// 时间源：生产用系统单调时钟，测试用可手动推进的时钟。
 pub trait Clock: Send + Sync {
-    fn now_ms(&self) -> u64;
+    fn now(&self) -> Duration;
 }
 
-/// 生产时钟：返回进程级单调毫秒。
+/// 生产时钟：返回进程级单调时间。
 #[derive(Default)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
-    fn now_ms(&self) -> u64 {
-        system_now_ms()
+    fn now(&self) -> Duration {
+        system_now()
     }
 }
 
 /// 测试用可手动推进时钟。
 #[derive(Default)]
 pub struct ManualClock {
-    now_ms: std::sync::atomic::AtomicU64,
+    now_ns: AtomicU64,
 }
 
 impl ManualClock {
+    /// 以“毫秒”为参数初始化（测试方便）。
     pub fn new(now_ms: u64) -> Self {
         Self {
-            now_ms: std::sync::atomic::AtomicU64::new(now_ms),
+            now_ns: AtomicU64::new(now_ms.saturating_mul(1_000_000)),
         }
     }
 
-    pub fn set(&self, now_ms: u64) {
-        self.now_ms.store(now_ms, std::sync::atomic::Ordering::SeqCst);
+    /// 直接用 `Duration` 初始化，保留原始精度。
+    pub fn new_duration(now: Duration) -> Self {
+        Self {
+            now_ns: AtomicU64::new(now.as_nanos().min(u64::MAX as u128) as u64),
+        }
     }
 
-    pub fn advance(&self, delta_ms: u64) {
-        self.now_ms.fetch_add(delta_ms, std::sync::atomic::Ordering::SeqCst);
+    /// 以毫秒设置（测试方便）。
+    pub fn set_ms(&self, now_ms: u64) {
+        self.now_ns.store(now_ms.saturating_mul(1_000_000), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 以毫秒推进（测试方便）。
+    pub fn advance_ms(&self, delta_ms: u64) {
+        self.now_ns.fetch_add(delta_ms.saturating_mul(1_000_000), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn advance(&self, delta: Duration) {
+        self.now_ns
+            .fetch_add(delta.as_nanos().min(u64::MAX as u128) as u64, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.now_ms.load(std::sync::atomic::Ordering::SeqCst)
+    fn now(&self) -> Duration {
+        Duration::from_nanos(self.now_ns.load(std::sync::atomic::Ordering::SeqCst))
     }
 }
 
@@ -123,20 +137,20 @@ pub struct TraceMeta {
     pub mint: Option<Pubkey>,
 }
 
-/// 单个签名对应的发送计时。
+/// 单个签名对应的发送计时（保留原始 `Duration`）。
 #[derive(Clone, Debug, Default)]
 pub struct SigTiming {
-    pub build_ms: Option<u64>,
-    pub send_ms: Option<u64>,
-    pub send_finished_at_ms: Option<u64>,
+    pub build: Option<Duration>,
+    pub send: Option<Duration>,
+    pub send_finished_at: Option<Duration>,
 }
 
 struct TraceInner {
     meta: TraceMeta,
     clock: Arc<dyn Clock>,
-    received_at_ms: u64,
-    sendapi_enter_ms: OnceLock<u64>,
-    result_at_ms: OnceLock<u64>,
+    received_at: Duration,
+    sendapi_enter: OnceLock<Duration>,
+    result_at: OnceLock<Duration>,
     landed_sig: Mutex<Option<Signature>>,
     per_sig: Mutex<HashMap<Signature, SigTiming>>,
 }
@@ -157,25 +171,25 @@ impl std::fmt::Debug for SendTrace {
 }
 
 impl SendTrace {
-    /// 使用系统单调时钟构造；`received_at_ms` 由调用方给出（可以和 `clock.now_ms()` 同一口径）。
-    pub fn new(meta: TraceMeta, received_at_ms: u64) -> Self {
-        Self::new_with_clock(meta, Arc::new(SystemClock), received_at_ms)
+    /// 使用系统单调时钟构造；`received_at` 由调用方给出（和 `clock.now()` 同一口径）。
+    pub fn new(meta: TraceMeta, received_at: Duration) -> Self {
+        Self::new_with_clock(meta, Arc::new(SystemClock), received_at)
     }
 
     /// 使用系统单调时钟，以“现在”为信号接收时刻。
     pub fn new_now(meta: TraceMeta) -> Self {
-        let now = system_now_ms();
+        let now = system_now();
         Self::new(meta, now)
     }
 
     /// 使用自定义时钟（测试 / 离线环境）。
-    pub fn new_with_clock(meta: TraceMeta, clock: Arc<dyn Clock>, received_at_ms: u64) -> Self {
+    pub fn new_with_clock(meta: TraceMeta, clock: Arc<dyn Clock>, received_at: Duration) -> Self {
         Self(Arc::new(TraceInner {
             meta,
             clock,
-            received_at_ms,
-            sendapi_enter_ms: OnceLock::new(),
-            result_at_ms: OnceLock::new(),
+            received_at,
+            sendapi_enter: OnceLock::new(),
+            result_at: OnceLock::new(),
             landed_sig: Mutex::new(None),
             per_sig: Mutex::new(HashMap::new()),
         }))
@@ -189,63 +203,51 @@ impl SendTrace {
         &self.0.clock
     }
 
-    pub fn received_at_ms(&self) -> u64 {
-        self.0.received_at_ms
+    pub fn received_at(&self) -> Duration {
+        self.0.received_at
     }
 
     /// sendapi 入口打点（第一次调用生效）。
     pub fn mark_sendapi_enter(&self) {
-        let now = self.0.clock.now_ms();
-        let _ = self.0.sendapi_enter_ms.set(now);
+        let now = self.0.clock.now();
+        let _ = self.0.sendapi_enter.set(now);
     }
 
-    pub fn sendapi_enter_ms(&self) -> Option<u64> {
-        self.0.sendapi_enter_ms.get().copied()
+    pub fn sendapi_enter(&self) -> Option<Duration> {
+        self.0.sendapi_enter.get().copied()
     }
 
-    /// 记录某笔 build 的耗时（毫秒）。
-    pub fn record_build_ms(&self, sig: Signature, ms: u64) {
+    /// 记录某笔 build 的耗时。
+    pub fn record_build(&self, sig: Signature, elapsed: Duration) {
         let mut map = self.0.per_sig.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(sig).or_default().build_ms = Some(ms);
+        map.entry(sig).or_default().build = Some(elapsed);
     }
 
-    pub fn record_build_elapsed(&self, sig: Signature, elapsed: Duration) {
-        self.record_build_ms(sig, elapsed.as_millis() as u64);
-    }
-
-    /// 记录某笔 send 的耗时（毫秒），并记下发送完成时刻（用于 confirm 耗时）。
-    /// 通常由 HTTP body 的“最后一帧被取走”回调调用，覆盖 fallback 值。
-    pub fn record_send_ms(&self, sig: Signature, ms: u64) {
-        let finished = self.0.clock.now_ms();
+    /// 记录某笔 send 的耗时，并记下发送完成时刻（用于 confirm 耗时）。
+    /// 通常是 HTTP body 最后一帧被取走时的回调；会覆盖 fallback 值。
+    pub fn record_send(&self, sig: Signature, elapsed: Duration) {
+        let finished = self.0.clock.now();
         let mut map = self.0.per_sig.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(sig).or_default();
-        entry.send_ms = Some(ms);
-        entry.send_finished_at_ms = Some(finished);
-    }
-
-    pub fn record_send_elapsed(&self, sig: Signature, elapsed: Duration) {
-        self.record_send_ms(sig, elapsed.as_millis() as u64);
+        entry.send = Some(elapsed);
+        entry.send_finished_at = Some(finished);
     }
 
     /// 只在尚无 send 计时时写入（非 HTTP 通道的兜底耗时）。
-    pub fn record_send_ms_if_absent(&self, sig: Signature, ms: u64) {
-        let finished = self.0.clock.now_ms();
+    pub fn record_send_if_absent(&self, sig: Signature, elapsed: Duration) {
+        let finished = self.0.clock.now();
         let mut map = self.0.per_sig.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(sig).or_default();
-        if entry.send_ms.is_none() {
-            entry.send_ms = Some(ms);
-            entry.send_finished_at_ms = Some(finished);
+        if entry.send.is_none() {
+            entry.send = Some(elapsed);
+            entry.send_finished_at = Some(finished);
         }
-    }
-
-    pub fn record_send_elapsed_if_absent(&self, sig: Signature, elapsed: Duration) {
-        self.record_send_ms_if_absent(sig, elapsed.as_millis() as u64);
     }
 
     /// 记录发送结果返回时刻；若有成交签名一并记下。
     pub fn finish(&self, landed_sig: Option<Signature>) {
-        let now = self.0.clock.now_ms();
-        let _ = self.0.result_at_ms.set(now);
+        let now = self.0.clock.now();
+        let _ = self.0.result_at.set(now);
         if let Some(sig) = landed_sig {
             *self.0.landed_sig.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig);
         }
@@ -260,17 +262,16 @@ impl SendTrace {
         let timing = per_sig.get(&sig).cloned().unwrap_or_default();
         drop(per_sig);
 
-        let sendapi_enter_ms = self.0.sendapi_enter_ms.get().copied();
-        let result_at_ms = self.0.result_at_ms.get().copied();
+        let sendapi_enter = self.0.sendapi_enter.get().copied();
+        let result_at = self.0.result_at.get().copied();
         BuyTiming {
-            signal_received_at_ms: self.0.received_at_ms,
-            sendapi_enter_ms,
-            receive_to_sendapi_ms: sendapi_enter_ms
-                .map(|enter| enter.saturating_sub(self.0.received_at_ms)),
-            build_ms: timing.build_ms,
-            send_ms: timing.send_ms,
-            result_at_ms,
-            confirm_ms: match (timing.send_finished_at_ms, result_at_ms) {
+            signal_received_at: self.0.received_at,
+            sendapi_enter,
+            receive_to_sendapi: sendapi_enter.map(|enter| enter.saturating_sub(self.0.received_at)),
+            build: timing.build,
+            send: timing.send,
+            result_at,
+            confirm: match (timing.send_finished_at, result_at) {
                 (Some(finished), Some(result)) => Some(result.saturating_sub(finished)),
                 _ => None,
             },
@@ -292,21 +293,21 @@ impl SendTrace {
     }
 }
 
-/// 通知 / 日志展示用的时间快照（毫秒）。
+/// 通知 / 日志展示用的时间快照（保留原始 `Duration`）。
 #[derive(Clone, Debug, Default)]
 pub struct BuyTiming {
-    pub signal_received_at_ms: u64,
-    pub sendapi_enter_ms: Option<u64>,
+    pub signal_received_at: Duration,
+    pub sendapi_enter: Option<Duration>,
     /// 信号接收 → 调用 sendapi
-    pub receive_to_sendapi_ms: Option<u64>,
+    pub receive_to_sendapi: Option<Duration>,
     /// build / 签名耗时
-    pub build_ms: Option<u64>,
+    pub build: Option<Duration>,
     /// 真正发送耗时（HTTP body 被取走 / 非 HTTP 的 send_tx 调用）
-    pub send_ms: Option<u64>,
+    pub send: Option<Duration>,
     /// sendapi 返回结果时刻
-    pub result_at_ms: Option<u64>,
+    pub result_at: Option<Duration>,
     /// 发送完成 → 确认结果
-    pub confirm_ms: Option<u64>,
+    pub confirm: Option<Duration>,
 }
 
 #[derive(Clone, Debug)]
