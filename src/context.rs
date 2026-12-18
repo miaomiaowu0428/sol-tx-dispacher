@@ -6,9 +6,10 @@
 //!   已存在的调用点保留不动，新写的直接用这里。）
 
 use crate::channel_pool::KeyProfile;
+use crate::trace::SendTrace;
 use sol_tx_send::platform_clients::HashParam;
-use solana_sdk::{message::AddressLookupTableAccount, pubkey::Pubkey, signature::Keypair, signer::Signer};
 use solana_sdk::signature::Signature;
+use solana_sdk::{message::AddressLookupTableAccount, pubkey::Pubkey, signature::Keypair, signer::Signer};
 use std::sync::Arc;
 
 /// 「签名已生成、即将发出」回调。
@@ -42,6 +43,8 @@ pub struct SendContext {
     /// 以及 `MultiBundleSender*`（`.with_fired()` 设置后，在并发发送收齐签名、
     /// **进入确认之前**回调）。
     pub fired: Option<FiredHook>,
+    /// 本次买入发送链路追踪（见 [`SendTrace`]）。默认 `None`，不改变任何现有行为。
+    pub trace: Option<SendTrace>,
 }
 
 impl SendContext {
@@ -52,6 +55,7 @@ impl SendContext {
             alt,
             key_profile: None,
             fired: None,
+            trace: None,
         }
     }
 
@@ -62,6 +66,12 @@ impl SendContext {
     /// 不设（默认）时整条发送链路与加这个字段之前逐字一致。
     pub fn with_fired(mut self, hook: FiredHook) -> Self {
         self.fired = Some(hook);
+        self
+    }
+
+    /// 挂上本次买入链路追踪，返回新 ctx（**opt-in**）。
+    pub fn with_trace(mut self, trace: SendTrace) -> Self {
+        self.trace = Some(trace);
         self
     }
 
@@ -120,6 +130,7 @@ impl SendContext {
             alt: Arc::new(alt),
             key_profile: None,
             fired: None,
+            trace: None,
         }
     }
 
@@ -145,6 +156,7 @@ impl SendContext {
             alt: Arc::new(alt),
             key_profile: None,
             fired: None,
+            trace: None,
         })
     }
 

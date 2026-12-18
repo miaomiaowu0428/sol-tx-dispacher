@@ -549,6 +549,27 @@ impl ClientRef {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) fn from_fake(fake: Arc<sol_tx_send::test_support::FakePlatform>) -> Self {
+        let display = fake.name.clone();
+        let build_fake = Arc::clone(&fake);
+        let build: BuildFn = Box::new(move |ixs, payer, tip, hash, config, memo| {
+            let memo_refs: Option<Vec<&str>> = memo.as_ref().map(|m| m.iter().map(String::as_str).collect());
+            match build_fake.build_v1_tx(ixs, payer, tip, hash, config, memo_refs) {
+                Ok(env) => Ok((env.sig(), env.inner_tx().clone())),
+                Err(e) => Err(e.to_string()),
+            }
+        });
+        Self {
+            display,
+            min_tip: fake.min_tip,
+            max_tip: None,
+            uses_tip_transfer: true,
+            build,
+            sender: fake,
+        }
+    }
+
     /// 第 `round` 轮这一笔**实际会写进交易的 tip**（`None` = 该平台不收 tip，日志标 `n/a`）。
     ///
     /// `base = cost.unwrap_or(min_tip)`，再 `+ round` 换签名；平台上限只影响日志显示，
@@ -581,6 +602,8 @@ pub(crate) struct PlannedSend {
     pub(crate) sender: Arc<dyn SendTx>,
     /// 日志用：这笔实际带的 tip（`None` = 平台不收 tip）
     pub(crate) tip: Option<u64>,
+    /// 本次买入链路追踪（无 trace 时为 None）
+    pub(crate) trace: Option<crate::trace::SendTrace>,
 }
 
 // -- 入口 ----------------------------------------------------------------------
@@ -660,6 +683,26 @@ impl<O: SlotOracle> TxDispacher<O> {
         ctx: &SendContext,
         plan: TipWindowPlan,
     ) -> Result<TipWindowOutcome, TipWindowError> {
+        if let Some(trace) = &ctx.trace {
+            trace.mark_sendapi_enter();
+        }
+        let res = self.send_tip_window_inner(ixs, ctx, plan).await;
+        if let Some(trace) = &ctx.trace {
+            let landed = match &res {
+                Ok(TipWindowOutcome::Landed { sig, .. }) => Some(*sig),
+                _ => None,
+            };
+            trace.finish(landed);
+        }
+        res
+    }
+
+    async fn send_tip_window_inner(
+        &self,
+        ixs: &[Instruction],
+        ctx: &SendContext,
+        plan: TipWindowPlan,
+    ) -> Result<TipWindowOutcome, TipWindowError> {
         // (1) 安全契约：nonce 模式下多轮 build 会互相冲突，直接拒绝
         if !matches!(ctx.hash_param, HashParam::Blockhash(_)) {
             log::error!("{LOG} 拒绝执行：SendContext 必须是 blockhash 模式（nonce 下多轮 build 会互相冲突）");
@@ -674,8 +717,15 @@ impl<O: SlotOracle> TxDispacher<O> {
         // (2) 整段（build + pacing）都在同一个 region / key profile 作用域里。
         //     入口地区固定 own_region：本接口不做 route 分流，理由见模块文档。
         let region = self.region_profile.own_region;
-        with_send_scope(Some(region), ctx.key_profile.clone(), async {
-            run_with_clients(&self.all_clients(), ixs, ctx, plan, region, ctx.key_profile.clone()).await
+        #[cfg(feature = "test-support")]
+        let clients = match &self.test_platform {
+            Some(fake) => vec![ClientRef::from_fake(fake.clone())],
+            None => self.all_clients(),
+        };
+        #[cfg(not(feature = "test-support"))]
+        let clients = self.all_clients();
+        with_send_scope(Some(region), ctx.key_profile.clone(), async move {
+            run_with_clients(&clients, ixs, ctx, plan, region, ctx.key_profile.clone()).await
         })
         .await
     }
@@ -770,9 +820,13 @@ pub(crate) async fn run_with_clients(
             }
             // 第 k 轮：tip = base + k（换签手段）
             let tip_in = c.tip_for_round(plan.cost, round);
+            let trace_build_start = ctx.trace.as_ref().map(|t| t.clock().now_ms());
             match (c.build)(ixs, &ctx.payer, &tip_in, &ctx.hash_param, config, memo.clone()) {
                 Ok((sig, tx)) => {
                     built += 1;
+                    if let (Some(trace), Some(start)) = (&ctx.trace, trace_build_start) {
+                        trace.record_build_ms(sig, trace.clock().now_ms().saturating_sub(start));
+                    }
                     // 每一轮/每个平台都是**不同的交易（不同签名）**，逐个上报给调用方，
                     // 它才能精确认领自己发出去的这笔。
                     ctx.notify_fired(sig);
@@ -784,6 +838,7 @@ pub(crate) async fn run_with_clients(
                         tx: Arc::new(tx),
                         sender: Arc::clone(&c.sender),
                         tip: c.effective_tip(plan.cost, round),
+                        trace: ctx.trace.clone(),
                     });
                 }
                 // 同一平台跨轮通常是同一个原因，只保留首次，避免刷屏
@@ -1013,8 +1068,26 @@ async fn pace_and_fire(
         let tip = v.tip;
         let round = v.round;
         let kp = key_profile.clone();
+        let trace = v.trace.clone();
         tokio::spawn(async move {
-            let res = with_send_scope(Some(region), kp, sender.send_tx(&tx)).await;
+            let send_t0 = std::time::Instant::now();
+            let send_clock_start = trace.as_ref().map(|t| t.clock().now_ms());
+            let timing_hook = trace.as_ref().map(|trace| {
+                let trace = trace.clone();
+                std::sync::Arc::new(move |ms: u64| trace.record_send_ms(sig, ms))
+                    as sol_tx_send::http_timing::SendTimingHook
+            });
+            let res = sol_tx_send::http_timing::with_send_timing_hook(
+                timing_hook,
+                with_send_scope(Some(region), kp, sender.send_tx(&tx)),
+            )
+            .await;
+            if let Some(trace) = &trace {
+                let fallback = send_clock_start
+                    .map(|start| trace.clock().now_ms().saturating_sub(start))
+                    .unwrap_or_else(|| send_t0.elapsed().as_millis() as u64);
+                trace.record_send_ms_if_absent(sig, fallback);
+            }
             let at = t0.elapsed().as_secs_f64() * 1000.0;
             match res {
                 Ok(()) => log::info!(
@@ -1191,6 +1264,7 @@ mod tests {
                         rec: Arc::clone(&rec),
                     }),
                     tip: Some(1_000),
+                    trace: None,
                 });
             }
         }

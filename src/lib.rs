@@ -22,9 +22,9 @@
 //! ```
 
 mod builder;
-mod config;
 mod bundle;
 mod channel_pool;
+mod config;
 mod context;
 mod fifo;
 mod fire;
@@ -32,26 +32,24 @@ mod region_plan;
 mod region_pool;
 mod strategy;
 mod tip_window;
+pub mod trace;
 pub mod warm;
 
 pub use builder::TxDispacherBuilder;
-pub use channel_pool::{
-    ChannelPool, KeyProfile, SEND_KEY_PROFILE, current_key_profile, with_key_profile,
-};
-pub use config::KEY_PROFILES_ENV;
-pub use region_plan::{
-    DEFAULT_PLAN, PLAN_PATH_ENV, Policy, RegionPlan, RegionProfile, SUPPORTED_VERSION,
-};
-pub use region_pool::{RegionPool, SEND_REGION, with_region};
 pub use bundle::{MultiBundleError, MultiBundleErrorV1, MultiBundleSender, MultiBundleSenderV1};
+pub use channel_pool::{ChannelPool, KeyProfile, SEND_KEY_PROFILE, current_key_profile, with_key_profile};
+pub use config::KEY_PROFILES_ENV;
 pub use context::{FiredHook, SendContext, merge_alts};
+pub use region_plan::{DEFAULT_PLAN, PLAN_PATH_ENV, Policy, RegionPlan, RegionProfile, SUPPORTED_VERSION};
+pub use region_pool::{RegionPool, SEND_REGION, with_region};
 pub use tip_window::{TipWindowError, TipWindowOutcome, TipWindowPlan};
+pub use trace::{BuyTiming, Clock, ManualClock, SendTrace, SignalSource, TraceMeta, TraceSnapshot};
 
 use fifo::FIFO_LEADERS;
 use nonce_cache::TxConfirmError;
 use sol_slot_leader::{LeaderInfo, SlotOracle};
-use sol_tx_send::platform_clients::{BundleSender, KeepAliveTarget, V1TxConfig, run_keep_alive};
 use sol_tx_send::platform_clients::Region;
+use sol_tx_send::platform_clients::{BundleSender, KeepAliveTarget, V1TxConfig, run_keep_alive};
 use std::sync::Arc;
 
 /// 走 tip-only 模式的 leader vote account（只靠 tip 竞价，不参与 cu_price 竞争）
@@ -640,12 +638,7 @@ pub struct ChannelInfo {
 }
 
 impl ChannelInfo {
-    fn channeled<T>(
-        platform: &'static str,
-        transport: &'static str,
-        pool: &ChannelPool<T>,
-        regions: Vec<Region>,
-    ) -> Self {
+    fn channeled<T>(platform: &'static str, transport: &'static str, pool: &ChannelPool<T>, regions: Vec<Region>) -> Self {
         Self {
             platform,
             transport,
@@ -720,6 +713,9 @@ pub struct TxDispacher<O: SlotOracle> {
     pub(crate) landx_udp: Option<Arc<ChannelPool<LandXUdp>>>,
     #[cfg(feature = "harmonic")]
     pub(crate) harmonic: Option<Arc<ChannelPool<HarmonicBlockEngine>>>,
+    /// 测试专用平台：仅 test-support feature 下存在；send_v1 / send_tip_window 会优先走它。
+    #[cfg(feature = "test-support")]
+    pub test_platform: Option<Arc<sol_tx_send::test_support::FakePlatform>>,
 }
 
 /// 将 anyhow::Error 转为 TxConfirmError（downcast 根因，downcast 不出当 Other）
@@ -765,11 +761,7 @@ fn log_send_plan(prefix: &str, plan: &SendPlan) {
 /// - region 给 `RegionPool` 选实例；
 /// - slot 只给逐平台日志关联用，不参与路由。
 async fn with_plan_ctx<F: std::future::Future>(plan: &SendPlan, fut: F) -> F::Output {
-    crate::region_pool::with_region(
-        plan.ingress,
-        crate::region_pool::with_send_slot(plan.slot, fut),
-    )
-    .await
+    crate::region_pool::with_region(plan.ingress, crate::region_pool::with_send_slot(plan.slot, fut)).await
 }
 
 impl<O: SlotOracle> TxDispacher<O> {
@@ -1085,11 +1077,7 @@ impl<O: SlotOracle> TxDispacher<O> {
     /// ```
     ///
     /// 作用域只覆盖这次调用；作用域外（以及其它任务）继续用默认 key。
-    pub async fn with_key_profile<T>(
-        &self,
-        profile: impl Into<KeyProfile>,
-        fut: impl std::future::Future<Output = T>,
-    ) -> T {
+    pub async fn with_key_profile<T>(&self, profile: impl Into<KeyProfile>, fut: impl std::future::Future<Output = T>) -> T {
         crate::channel_pool::with_key_profile(profile, fut).await
     }
 
@@ -1108,7 +1096,19 @@ impl<O: SlotOracle> TxDispacher<O> {
         // 同步 fire-and-forget 路径没有 async scope，用 sync_scope 把 key profile 带进去。
         sync_scoped_by_ctx(ctx, || {
             let mut sigs = hashbrown::HashSet::new();
-            fire::fire_client(client, ixs, &ctx.payer, None, &ctx.hash_param, &cu, &ctx.alt, ctx.fired.as_ref(), None, &mut sigs);
+            fire::fire_client(
+                client,
+                ixs,
+                &ctx.payer,
+                None,
+                &ctx.hash_param,
+                &cu,
+                &ctx.alt,
+                ctx.fired.as_ref(),
+                ctx.trace.as_ref(),
+                None,
+                &mut sigs,
+            );
             sigs.into_iter().next()
         })
     }
@@ -1237,7 +1237,10 @@ impl<O: SlotOracle> TxDispacher<O> {
         }
         scoped_by_ctx(
             ctx,
-            with_plan_ctx(&plan, strategy::dispatch(self, ixs, ctx, plan.route, tip_strategy, cu, confirm_timeout_secs)),
+            with_plan_ctx(
+                &plan,
+                strategy::dispatch(self, ixs, ctx, plan.route, tip_strategy, cu, confirm_timeout_secs),
+            ),
         )
         .await
         .map_err(into_tx_confirm_err)
@@ -1360,7 +1363,10 @@ impl<O: SlotOracle> TxDispacher<O> {
         }
         scoped_by_ctx(
             ctx,
-            with_plan_ctx(&plan, strategy::dispatch_with_cost(self, ixs, ctx, plan.route, config, confirm_timeout_secs)),
+            with_plan_ctx(
+                &plan,
+                strategy::dispatch_with_cost(self, ixs, ctx, plan.route, config, confirm_timeout_secs),
+            ),
         )
         .await
         .map_err(into_tx_confirm_err)
@@ -1426,6 +1432,43 @@ impl<O: SlotOracle> TxDispacher<O> {
         cfg: SpendConfig,
         confirm_timeout_secs: u64,
     ) -> Result<(solana_sdk::signature::Signature, grpc_client::TransactionFormat), TxConfirmError> {
+        if let Some(trace) = &ctx.trace {
+            trace.mark_sendapi_enter();
+        }
+        let res = self
+            .send_v1_inner(ixs, ctx, target_slot, cfg, confirm_timeout_secs)
+            .await;
+        if let Some(trace) = &ctx.trace {
+            trace.finish(res.as_ref().ok().map(|(sig, _)| *sig));
+        }
+        res
+    }
+
+    async fn send_v1_inner(
+        &self,
+        ixs: &[solana_sdk::instruction::Instruction],
+        ctx: &SendContext,
+        target_slot: u64,
+        cfg: SpendConfig,
+        confirm_timeout_secs: u64,
+    ) -> Result<(solana_sdk::signature::Signature, grpc_client::TransactionFormat), TxConfirmError> {
+        // 仅离线测试：test-support 注入 fake 平台时，走真实 fire/confirmation 链路。
+        #[cfg(feature = "test-support")]
+        if let Some(fake) = self.test_platform.clone() {
+            let rx = nonce_cache::tx_result_channel::subscribe();
+            let mut sigs = hashbrown::HashSet::new();
+            let tip = cfg.as_tip_strategy().map(|s| s.compute(fake.min_tip));
+            fire::fire_v1_client(
+                &fake,
+                ixs,
+                ctx,
+                tip,
+                cfg.as_tip_config(),
+                cfg.memo,
+                &mut sigs,
+            );
+            return nonce_cache::confirm_tx(rx, sigs, confirm_timeout_secs).await;
+        }
         let plan = self.plan(target_slot);
         log_send_plan("send_v1", &plan);
         match cfg.mode {
@@ -1742,9 +1785,7 @@ mod tests {
     #[tokio::test]
     async fn send_reads_leader_cache_once() {
         let d = TxDispacher::builder(CountingOracle::new(None)).build();
-        let _ = d
-            .send(&[], &empty_ctx(), 1, None, (Some(100_000), None), 0)
-            .await;
+        let _ = d.send(&[], &empty_ctx(), 1, None, (Some(100_000), None), 0).await;
         assert_eq!(d.oracle.calls(), 1);
     }
 
@@ -1752,9 +1793,7 @@ mod tests {
     #[tokio::test]
     async fn cost_send_reads_leader_cache_once() {
         let d = TxDispacher::builder(CountingOracle::new(None)).build();
-        let _ = d
-            .send_v1(&[], &empty_ctx(), 1, SpendConfig::cost(1_000, 100_000), 0)
-            .await;
+        let _ = d.send_v1(&[], &empty_ctx(), 1, SpendConfig::cost(1_000, 100_000), 0).await;
         assert_eq!(d.oracle.calls(), 1, "Cost 路径不能二次查 oracle");
     }
 
@@ -1762,9 +1801,7 @@ mod tests {
     #[tokio::test]
     async fn tip_only_send_reads_leader_cache_once() {
         let d = TxDispacher::builder(CountingOracle::new(None)).build();
-        let _ = d
-            .send_tip_only(&[], &empty_ctx(), 1, 5_000, 100_000, 0)
-            .await;
+        let _ = d.send_tip_only(&[], &empty_ctx(), 1, 5_000, 100_000, 0).await;
         assert_eq!(d.oracle.calls(), 1);
     }
 
@@ -1869,10 +1906,7 @@ mod tests {
 
         let targets = d.keep_alive_targets();
         for needle in ["fr.gateway", "ams.gateway", "lon.gateway"] {
-            assert!(
-                targets.iter().any(|t| t.url.contains(needle)),
-                "缺少 {needle}: {targets:?}"
-            );
+            assert!(targets.iter().any(|t| t.url.contains(needle)), "缺少 {needle}: {targets:?}");
         }
 
         // 不能有重复的探测 URL（同一 origin 只 ping 一次）
@@ -1982,11 +2016,7 @@ mod tests {
             .helius_swqos_pool(RegionPool::build(&profile, |r| HeliusSwqos::init_with("k", r)))
             .build();
 
-        let helius: Vec<_> = d
-            .keep_alive_targets()
-            .into_iter()
-            .filter(|t| t.name == "Helius")
-            .collect();
+        let helius: Vec<_> = d.keep_alive_targets().into_iter().filter(|t| t.name == "Helius").collect();
         assert_eq!(helius.len(), 2, "FRA + AMS 各一条: {helius:?}");
         for t in &helius {
             assert!(t.url.ends_with("/ping"), "{t:?}");
@@ -2081,10 +2111,7 @@ mod tests {
         let without = TxDispacher::builder(NoopOracle).astralane_pool(primary()).build();
         let with_alt = TxDispacher::builder(NoopOracle)
             .astralane_pool(
-                ChannelPool::new(primary()).with_alt(
-                    "alt",
-                    RegionPool::build(&profile, |r| Astralane::init_with("alt-key", r)),
-                ),
+                ChannelPool::new(primary()).with_alt("alt", RegionPool::build(&profile, |r| Astralane::init_with("alt-key", r))),
             )
             .build();
 
@@ -2122,7 +2149,11 @@ mod tests {
             )
             .build();
 
-        let a = d.channels().into_iter().find(|c| c.platform == "Astralane").expect("应有 Astralane");
+        let a = d
+            .channels()
+            .into_iter()
+            .find(|c| c.platform == "Astralane")
+            .expect("应有 Astralane");
         assert_eq!(a.key_profiles, vec!["alt".to_string()]);
     }
 

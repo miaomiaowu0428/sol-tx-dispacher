@@ -1,10 +1,10 @@
 //! TxDispacherBuilder — 逐个注入平台客户端，build() 得到 TxDispacher。
 
-use crate::TxDispacher;
 use crate::RegionProfile;
+use crate::TxDispacher;
 use crate::channel_pool::ChannelPool;
-use sol_tx_send::constants::REGION;
 use sol_slot_leader::SlotOracle;
+use sol_tx_send::constants::REGION;
 use std::sync::Arc;
 
 #[cfg(feature = "astralane")]
@@ -94,6 +94,8 @@ pub struct TxDispacherBuilder<O: SlotOracle> {
     landx_udp: Option<Arc<ChannelPool<LandXUdp>>>,
     #[cfg(feature = "harmonic")]
     harmonic: Option<Arc<ChannelPool<HarmonicBlockEngine>>>,
+    #[cfg(feature = "test-support")]
+    test_platform: Option<Arc<sol_tx_send::test_support::FakePlatform>>,
 }
 
 impl<O: SlotOracle> TxDispacherBuilder<O> {
@@ -141,7 +143,16 @@ impl<O: SlotOracle> TxDispacherBuilder<O> {
             landx_udp: None,
             #[cfg(feature = "harmonic")]
             harmonic: None,
+            #[cfg(feature = "test-support")]
+            test_platform: None,
         }
+    }
+
+    /// 注入离线测试平台（仅 test-support）。
+    #[cfg(feature = "test-support")]
+    pub fn test_platform(mut self, c: sol_tx_send::test_support::FakePlatform) -> Self {
+        self.test_platform = Some(Arc::new(c));
+        self
     }
 
     /// 注入地区计划（决定 leader 所在地区 -> 用哪个入口地区的 client）。
@@ -285,7 +296,6 @@ impl<O: SlotOracle> TxDispacherBuilder<O> {
         self.harmonic = Some(Arc::new(p.into()));
         self
     }
-
 
     // ── 多地区 setter（接收已按 fanout 构造好的 RegionPool，或带 alt key 的 ChannelPool）
     #[cfg(feature = "astralane")]
@@ -453,6 +463,8 @@ impl<O: SlotOracle> TxDispacherBuilder<O> {
             landx_udp: self.landx_udp,
             #[cfg(feature = "harmonic")]
             harmonic: self.harmonic,
+            #[cfg(feature = "test-support")]
+            test_platform: self.test_platform,
         }
     }
 }

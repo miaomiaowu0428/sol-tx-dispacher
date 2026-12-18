@@ -13,8 +13,8 @@
 use crate::{
     CostConfig, CostTxConfig, SendContext, SendRoute, TipStrategy, TxDispacher, fire::fire_client, fire::fire_v1_client,
 };
-use hashbrown::HashSet;
 use grpc_client::TransactionFormat;
+use hashbrown::HashSet;
 use nonce_cache::{TxConfirmError, confirm_tx, tx_result_channel};
 use sol_slot_leader::SlotOracle;
 use sol_tx_send::platform_clients::{BuildTx, V1TxConfig};
@@ -127,8 +127,6 @@ pub(crate) async fn dispatch_with_cost<O: SlotOracle>(
     result.map_err(|e| anyhow::Error::from(e).context("send_with_cost failed"))
 }
 
-
-
 // ── 内部辅助 ──────────────────────────────────────────────────────────────────
 
 /// `Option<TipStrategy>` → `Option<u64>`。
@@ -208,7 +206,9 @@ async fn harmonic_mode<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt, ctx.fired.as_ref(),
+                    &ctx.alt,
+                    ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -256,7 +256,9 @@ async fn harmonic_mode<O: SlotOracle>(
                 None,
                 &ctx.hash_param,
                 &harmonic_cu,
-                &ctx.alt, ctx.fired.as_ref(),
+                &ctx.alt,
+                ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                 Some(&*MEMO_TAG),
                 &mut sigs,
             );
@@ -361,7 +363,9 @@ async fn jito_mode<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt, ctx.fired.as_ref(),
+                    &ctx.alt,
+                    ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -440,7 +444,9 @@ async fn fallback_mode<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu,
-                    &ctx.alt, ctx.fired.as_ref(),
+                    &ctx.alt,
+                    ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -461,7 +467,9 @@ async fn fallback_mode<O: SlotOracle>(
                     t1,
                     &ctx.hash_param,
                     &cu,
-                    &ctx.alt, ctx.fired.as_ref(),
+                    &ctx.alt,
+                    ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -472,7 +480,9 @@ async fn fallback_mode<O: SlotOracle>(
                     t2,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt, ctx.fired.as_ref(),
+                    &ctx.alt,
+                    ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -492,7 +502,9 @@ async fn fallback_mode<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt, ctx.fired.as_ref(),
+                    &ctx.alt,
+                    ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -638,10 +650,7 @@ async fn fallback_cost_mode<O: SlotOracle>(
     } else {
         0
     };
-    let cu = (
-        Some(cu_limit),
-        if cu_price > 0 { Some(cu_price) } else { None },
-    );
+    let cu = (Some(cu_limit), if cu_price > 0 { Some(cu_price) } else { None });
     let cu_no_price = (Some(cu_limit), None);
 
     // 两个 tip 值：带 price 那笔用低比例保底，纯 tip 那笔用全额。
@@ -660,7 +669,9 @@ async fn fallback_cost_mode<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu,
-                    &ctx.alt, ctx.fired.as_ref(),
+                    &ctx.alt,
+                    ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -686,7 +697,9 @@ async fn fallback_cost_mode<O: SlotOracle>(
                     t1,
                     &ctx.hash_param,
                     &cu,
-                    &ctx.alt, ctx.fired.as_ref(),
+                    &ctx.alt,
+                    ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -697,7 +710,9 @@ async fn fallback_cost_mode<O: SlotOracle>(
                     t2,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt, ctx.fired.as_ref(),
+                    &ctx.alt,
+                    ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -717,7 +732,9 @@ async fn fallback_cost_mode<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt, ctx.fired.as_ref(),
+                    &ctx.alt,
+                    ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -816,7 +833,9 @@ pub(crate) async fn dispatch_cheap<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu,
-                    &ctx.alt, ctx.fired.as_ref(),
+                    &ctx.alt,
+                    ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -847,9 +866,7 @@ pub(crate) async fn dispatch_cheap<O: SlotOracle>(
     #[cfg(feature = "jito")]
     fire_cheap!(d.jito);
 
-    confirm_tx(rx, sigs, timeout_secs)
-        .await
-        .map_err(anyhow::Error::new)
+    confirm_tx(rx, sigs, timeout_secs).await.map_err(anyhow::Error::new)
 }
 
 // ── tip_only_auto ────────────────────────────────────────────────────────
@@ -890,7 +907,9 @@ async fn tip_only_auto<O: SlotOracle>(
             tip,
             &ctx.hash_param,
             &(Some(cu_limit), Some(cu_price)),
-            &ctx.alt, ctx.fired.as_ref(),
+            &ctx.alt,
+            ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
             Some(&*MEMO_TAG),
             &mut sigs,
         );
@@ -990,62 +1009,59 @@ async fn fire_all_parallel(
                 handles.push(tokio::spawn(crate::channel_pool::with_optional_key_profile(
                     key_profile.clone(),
                     async move {
-                    let memo_ref: Option<&str> = memo.as_deref();
-                    let memo_vec: Option<Vec<&str>> = memo_ref.map(|m| vec![m]);
-                    match c.build_v0_tx(&ixs, &payer, &tip, &hash_param, &cu, &alt, memo_vec) {
-                        Ok(env) => {
-                            let sig = env.sig();
-                            let tx = env.inner_tx().clone();
-                            log::info!(
-                                "[par] 🚀 {} slot={:?} region_hint={:?} tip={:?} cu={:?} gas_lamports={:?} sig={}",
-                                c,
-                                slot,
-                                region,
-                                tip,
-                                cu,
-                                gas_lamports,
-                                sig
-                            );
-                            sigs.lock().unwrap().push(sig);
-                            if let Some(hook) = &fired {
-                                hook(sig);
-                            }
-                            let sender = Arc::clone(&c);
-                            let key_profile_for_send = key_profile.clone();
-                            tokio::spawn(async move {
-                                // 与 fire_client 一致：task-local 不跨 spawn，发送前重新 scope。
-                                let res = crate::channel_pool::with_send_scope(
+                        let memo_ref: Option<&str> = memo.as_deref();
+                        let memo_vec: Option<Vec<&str>> = memo_ref.map(|m| vec![m]);
+                        match c.build_v0_tx(&ixs, &payer, &tip, &hash_param, &cu, &alt, memo_vec) {
+                            Ok(env) => {
+                                let sig = env.sig();
+                                let tx = env.inner_tx().clone();
+                                log::info!(
+                                    "[par] 🚀 {} slot={:?} region_hint={:?} tip={:?} cu={:?} gas_lamports={:?} sig={}",
+                                    c,
+                                    slot,
                                     region,
-                                    key_profile_for_send,
-                                    sender.send_tx(&tx),
-                                )
-                                .await;
-                                if let Err(e) = res {
-                                    log::error!(
-                                        "[par] {} send failed: {} (slot={:?} region_hint={:?} tip={:?} sig={})",
-                                        sender,
-                                        e,
-                                        slot,
-                                        region,
-                                        tip,
-                                        sig
-                                    );
+                                    tip,
+                                    cu,
+                                    gas_lamports,
+                                    sig
+                                );
+                                sigs.lock().unwrap().push(sig);
+                                if let Some(hook) = &fired {
+                                    hook(sig);
                                 }
-                            });
+                                let sender = Arc::clone(&c);
+                                let key_profile_for_send = key_profile.clone();
+                                tokio::spawn(async move {
+                                    // 与 fire_client 一致：task-local 不跨 spawn，发送前重新 scope。
+                                    let res =
+                                        crate::channel_pool::with_send_scope(region, key_profile_for_send, sender.send_tx(&tx))
+                                            .await;
+                                    if let Err(e) = res {
+                                        log::error!(
+                                            "[par] {} send failed: {} (slot={:?} region_hint={:?} tip={:?} sig={})",
+                                            sender,
+                                            e,
+                                            slot,
+                                            region,
+                                            tip,
+                                            sig
+                                        );
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                log::error!(
+                                    "[par] {} build: {} (slot={:?} region_hint={:?} tip={:?} cu={:?})",
+                                    c,
+                                    e,
+                                    slot,
+                                    region,
+                                    tip,
+                                    cu
+                                );
+                            }
                         }
-                        Err(e) => {
-                            log::error!(
-                                "[par] {} build: {} (slot={:?} region_hint={:?} tip={:?} cu={:?})",
-                                c,
-                                e,
-                                slot,
-                                region,
-                                tip,
-                                cu
-                            );
-                        }
-                    }
-                },
+                    },
                 )));
             }
         };
@@ -1137,7 +1153,9 @@ async fn tip_only_harmonic<O: SlotOracle>(
                 None,
                 &ctx.hash_param,
                 &harmonic_cu,
-                &ctx.alt, ctx.fired.as_ref(),
+                &ctx.alt,
+                ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                 Some(&*MEMO_TAG),
                 &mut sigs,
             );
@@ -1160,9 +1178,7 @@ async fn tip_only_harmonic<O: SlotOracle>(
         &mut sigs,
     )
     .await;
-    confirm_tx(rx, sigs, timeout_secs)
-        .await
-        .map_err(anyhow::Error::new)
+    confirm_tx(rx, sigs, timeout_secs).await.map_err(anyhow::Error::new)
 }
 
 /// Jito 出块：只发 tip-capable 平台（Jito/QUIC/FlashBlock 等）。
@@ -1195,7 +1211,9 @@ async fn tip_only_jito<O: SlotOracle>(
                     tip,
                     &ctx.hash_param,
                     &cu_no_price,
-                    &ctx.alt, ctx.fired.as_ref(),
+                    &ctx.alt,
+                    ctx.fired.as_ref(),
+                    ctx.trace.as_ref(),
                     Some(&*MEMO_TAG),
                     &mut sigs,
                 );
@@ -1222,9 +1240,7 @@ async fn tip_only_jito<O: SlotOracle>(
     #[cfg(feature = "jito")]
     fire_tip!(d.jito);
 
-    confirm_tx(rx, sigs, timeout_secs)
-        .await
-        .map_err(anyhow::Error::new)
+    confirm_tx(rx, sigs, timeout_secs).await.map_err(anyhow::Error::new)
 }
 
 /// Fallback：全平台 tip-only 一发。
@@ -1254,9 +1270,7 @@ async fn tip_only_fallback<O: SlotOracle>(
         &mut sigs,
     )
     .await;
-    confirm_tx(rx, sigs, timeout_secs)
-        .await
-        .map_err(anyhow::Error::new)
+    confirm_tx(rx, sigs, timeout_secs).await.map_err(anyhow::Error::new)
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -2064,60 +2078,57 @@ async fn fire_all_parallel_v1(
                 handles.push(tokio::spawn(crate::channel_pool::with_optional_key_profile(
                     key_profile.clone(),
                     async move {
-                    let memo_ref: Option<&str> = memo.as_deref();
-                    let memo_vec: Option<Vec<&str>> = memo_ref.map(|m| vec![m]);
-                    match c.build_v1_tx(&ixs, &payer, &tip, &hash_param, config, memo_vec) {
-                        Ok(env) => {
-                            let sig = env.sig();
-                            let tx = env.inner_tx().clone();
-                            log::info!(
-                                "[par-v1] 🚀 {} slot={:?} region_hint={:?} tip={:?} config={:?} sig={}",
-                                c,
-                                slot,
-                                region,
-                                tip,
-                                config,
-                                sig
-                            );
-                            sigs.lock().unwrap().push(sig);
-                            if let Some(hook) = &fired {
-                                hook(sig);
-                            }
-                            let sender = Arc::clone(&c);
-                            let key_profile_for_send = key_profile.clone();
-                            tokio::spawn(async move {
-                                let res = crate::channel_pool::with_send_scope(
+                        let memo_ref: Option<&str> = memo.as_deref();
+                        let memo_vec: Option<Vec<&str>> = memo_ref.map(|m| vec![m]);
+                        match c.build_v1_tx(&ixs, &payer, &tip, &hash_param, config, memo_vec) {
+                            Ok(env) => {
+                                let sig = env.sig();
+                                let tx = env.inner_tx().clone();
+                                log::info!(
+                                    "[par-v1] 🚀 {} slot={:?} region_hint={:?} tip={:?} config={:?} sig={}",
+                                    c,
+                                    slot,
                                     region,
-                                    key_profile_for_send,
-                                    sender.send_tx(&tx),
-                                )
-                                .await;
-                                if let Err(e) = res {
-                                    log::error!(
-                                        "[par-v1] {} send failed: {} (slot={:?} region_hint={:?} tip={:?} sig={})",
-                                        sender,
-                                        e,
-                                        slot,
-                                        region,
-                                        tip,
-                                        sig
-                                    );
+                                    tip,
+                                    config,
+                                    sig
+                                );
+                                sigs.lock().unwrap().push(sig);
+                                if let Some(hook) = &fired {
+                                    hook(sig);
                                 }
-                            });
+                                let sender = Arc::clone(&c);
+                                let key_profile_for_send = key_profile.clone();
+                                tokio::spawn(async move {
+                                    let res =
+                                        crate::channel_pool::with_send_scope(region, key_profile_for_send, sender.send_tx(&tx))
+                                            .await;
+                                    if let Err(e) = res {
+                                        log::error!(
+                                            "[par-v1] {} send failed: {} (slot={:?} region_hint={:?} tip={:?} sig={})",
+                                            sender,
+                                            e,
+                                            slot,
+                                            region,
+                                            tip,
+                                            sig
+                                        );
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                log::error!(
+                                    "[par-v1] {} build: {} (slot={:?} region_hint={:?} tip={:?} config={:?})",
+                                    c,
+                                    e,
+                                    slot,
+                                    region,
+                                    tip,
+                                    config
+                                );
+                            }
                         }
-                        Err(e) => {
-                            log::error!(
-                                "[par-v1] {} build: {} (slot={:?} region_hint={:?} tip={:?} config={:?})",
-                                c,
-                                e,
-                                slot,
-                                region,
-                                tip,
-                                config
-                            );
-                        }
-                    }
-                },
+                    },
                 )));
             }
         };
@@ -2194,15 +2205,7 @@ pub(crate) async fn dispatch_cheap_v1<O: SlotOracle>(
             if let Some(c) = &$client_opt {
                 let min = c.as_ref().get_min_tip_amount();
                 let tip = opt_tip(tip_strategy, min);
-                fire_v1_client(
-                    c,
-                    ixs,
-                    ctx,
-                    tip,
-                    config,
-                    Some(&*MEMO_TAG),
-                    &mut sigs,
-                );
+                fire_v1_client(c, ixs, ctx, tip, config, Some(&*MEMO_TAG), &mut sigs);
             }
         };
     }
@@ -2224,9 +2227,7 @@ pub(crate) async fn dispatch_cheap_v1<O: SlotOracle>(
     #[cfg(feature = "jito")]
     fire_v1_cheap!(d.jito);
 
-    confirm_tx(rx, sigs, timeout_secs)
-        .await
-        .map_err(anyhow::Error::new)
+    confirm_tx(rx, sigs, timeout_secs).await.map_err(anyhow::Error::new)
 }
 
 #[cfg(test)]
@@ -2267,4 +2268,3 @@ mod tests {
         assert_eq!(tip_only_tip(None, 1_000), 5_000);
     }
 }
-
