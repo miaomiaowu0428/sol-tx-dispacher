@@ -283,14 +283,26 @@ impl SendTrace {
     }
 
     /// 记录某笔 send 的耗时，并记下发送完成时刻（用于 confirm 耗时）。
-    /// 通常是 HTTP body 最后一帧被取走时的回调；会覆盖 fallback 值。
+    ///
+    /// 通常是 HTTP body 最后一帧被取走时的回调。同一签名可能被多个入口/多遍
+    /// 投递（如 Astralane endpoint fanout、Harmonic 重复投递），这些回调会并发
+    /// 到达；**保留最早的一次**才代表这笔真正交出去的最短时间，不能用后到者的
+    /// 耗时覆盖。
     pub fn record_send(&self, sig: Signature, elapsed: Duration) {
         let finished = self.0.clock.now();
         let mut map = self.0.per_sig.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(sig).or_default();
-        entry.send = Some(elapsed);
-        entry.send_finished_at = Some(finished);
-        entry.send_source = Some(SendSource::HttpBody);
+        let should_replace = match (entry.send, entry.send_source) {
+            (None, _) => true,
+            // 兜底值只能被 HTTP body 打点覆盖。
+            (Some(_), Some(SendSource::Fallback)) => true,
+            (Some(old), _) => elapsed < old,
+        };
+        if should_replace {
+            entry.send = Some(elapsed);
+            entry.send_finished_at = Some(finished);
+            entry.send_source = Some(SendSource::HttpBody);
+        }
     }
 
     /// 只在尚无 send 计时时写入（非 HTTP 通道的兜底耗时）。
@@ -397,4 +409,51 @@ pub struct TraceSnapshot {
     pub meta: TraceMeta,
     pub landed_sig: Signature,
     pub timing: BuyTiming,
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trace_at(now_ms: u64) -> SendTrace {
+        SendTrace::new_with_clock(
+            TraceMeta {
+                strategy: "test".into(),
+                tag: "test".into(),
+                signal_sig: Signature::default(),
+                signal_source: SignalSource::Shred,
+                memo_tag: "memo".into(),
+                mint: None,
+            },
+            Arc::new(ManualClock::new(now_ms)),
+            Duration::from_millis(now_ms),
+        )
+    }
+
+    #[test]
+    fn record_send_keeps_the_earliest_fanout_callback() {
+        let trace = trace_at(1_000);
+        let sig = Signature::default();
+        trace.record_send(sig, Duration::from_millis(40));
+        trace.record_send(sig, Duration::from_millis(20));
+        trace.record_send(sig, Duration::from_millis(30));
+
+        let timing = trace.timing_for(sig);
+        assert_eq!(timing.send, Some(Duration::from_millis(20)));
+        assert_eq!(timing.send_source, Some(SendSource::HttpBody));
+    }
+
+    #[test]
+    fn http_callback_replaces_fallback_even_if_it_is_slower() {
+        let trace = trace_at(1_000);
+        let sig = Signature::default();
+        trace.record_send_if_absent(sig, Duration::from_millis(5));
+        assert_eq!(trace.timing_for(sig).send_source, Some(SendSource::Fallback));
+
+        trace.record_send(sig, Duration::from_millis(20));
+        let timing = trace.timing_for(sig);
+        assert_eq!(timing.send, Some(Duration::from_millis(20)));
+        assert_eq!(timing.send_source, Some(SendSource::HttpBody));
+    }
 }
