@@ -143,6 +143,10 @@ pub struct SigTiming {
     pub build: Option<Duration>,
     pub send: Option<Duration>,
     pub send_finished_at: Option<Duration>,
+    /// 本次交易设置的计算单元上限。
+    pub cu_limit: Option<u32>,
+    /// 链上确认回来的总 CU 消耗（失败交易也可能有）。
+    pub cu_consumed: Option<u64>,
     /// send 耗时的来源：HTTP body 被取走（`http`）还是整个 `send_tx` 的兜底（`fallback`）。
     pub send_source: Option<SendSource>,
 }
@@ -247,6 +251,20 @@ impl SendTrace {
         map.entry(sig).or_default().build = Some(elapsed);
     }
 
+    /// 记录这笔交易实际设置的计算单元上限。
+    pub fn record_cu_limit(&self, sig: Signature, cu_limit: u32) {
+        let mut map = self.0.per_sig.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(sig).or_default().cu_limit = Some(cu_limit);
+    }
+
+    /// 记录链上确认回来的总 CU 消耗。
+    pub fn record_cu_consumed(&self, sig: Signature, consumed: Option<u64>) {
+        if let Some(v) = consumed {
+            let mut map = self.0.per_sig.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(sig).or_default().cu_consumed = Some(v);
+        }
+    }
+
     /// 记录某笔 send 的耗时，并记下发送完成时刻（用于 confirm 耗时）。
     /// 通常是 HTTP body 最后一帧被取走时的回调；会覆盖 fallback 值。
     pub fn record_send(&self, sig: Signature, elapsed: Duration) {
@@ -300,6 +318,8 @@ impl SendTrace {
             build: timing.build,
             send: timing.send,
             send_source: timing.send_source,
+            cu_limit: timing.cu_limit,
+            cu_consumed: timing.cu_consumed,
             result_at,
             confirm: match (timing.send_finished_at, result_at) {
                 (Some(finished), Some(result)) => Some(result.saturating_sub(finished)),
@@ -342,6 +362,10 @@ pub struct BuyTiming {
     pub send: Option<Duration>,
     /// send 耗时来自 HTTP body hook 还是兜底的整个 send_tx。
     pub send_source: Option<SendSource>,
+    /// 这笔交易的 compute_unit_limit 设置。
+    pub cu_limit: Option<u32>,
+    /// 链上确认回来的总 CU 消耗。
+    pub cu_consumed: Option<u64>,
     /// sendapi 返回结果时刻
     pub result_at: Option<Duration>,
     /// 发送完成 → 确认结果

@@ -199,6 +199,9 @@ pub fn fire_v1_client<C>(
     if let (Some(trace), Some(start)) = (&trace, trace_build_start) {
         trace.record_build(sig, trace.clock().now().saturating_sub(start));
     }
+    if let (Some(trace), Some(limit)) = (&trace, config.compute_unit_limit) {
+        trace.record_cu_limit(sig, limit);
+    }
 
     // ② 借用已释放，可以 clone Arc
     sigs.insert(sig);

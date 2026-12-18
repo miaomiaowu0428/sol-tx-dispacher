@@ -689,7 +689,10 @@ impl<O: SlotOracle> TxDispacher<O> {
         let res = self.send_tip_window_inner(ixs, ctx, plan).await;
         if let Some(trace) = &ctx.trace {
             let landed = match &res {
-                Ok(TipWindowOutcome::Landed { sig, .. }) => Some(*sig),
+                Ok(TipWindowOutcome::Landed { sig, tx, .. }) => {
+                    trace.record_cu_consumed(*sig, tx.meta.as_ref().and_then(|m| m.compute_units_consumed));
+                    Some(*sig)
+                }
                 _ => None,
             };
             trace.finish(landed);
@@ -826,6 +829,9 @@ pub(crate) async fn run_with_clients(
                     built += 1;
                     if let (Some(trace), Some(start)) = (&ctx.trace, trace_build_start) {
                         trace.record_build(sig, trace.clock().now().saturating_sub(start));
+                    }
+                    if let Some(trace) = &ctx.trace {
+                        trace.record_cu_limit(sig, plan.cu_limit);
                     }
                     // 每一轮/每个平台都是**不同的交易（不同签名）**，逐个上报给调用方，
                     // 它才能精确认领自己发出去的这笔。

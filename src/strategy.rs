@@ -2089,6 +2089,9 @@ async fn fire_all_parallel_v1(
                                 if let (Some(trace), Some(start)) = (&trace, trace_build_start) {
                                     trace.record_build(sig, trace.clock().now().saturating_sub(start));
                                 }
+                                if let (Some(trace), Some(limit)) = (&trace, config.compute_unit_limit) {
+                                    trace.record_cu_limit(sig, limit);
+                                }
                                 log::info!(
                                     "[par-v1] 🚀 {} slot={:?} region_hint={:?} tip={:?} config={:?} sig={}",
                                     c,

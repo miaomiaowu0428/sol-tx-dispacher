@@ -1439,6 +1439,15 @@ impl<O: SlotOracle> TxDispacher<O> {
             .send_v1_inner(ixs, ctx, target_slot, cfg, confirm_timeout_secs)
             .await;
         if let Some(trace) = &ctx.trace {
+            match &res {
+                Ok((sig, tx)) => {
+                    trace.record_cu_consumed(*sig, tx.meta.as_ref().and_then(|m| m.compute_units_consumed));
+                }
+                Err(TxConfirmError::Failed { signature, tx, .. } | TxConfirmError::MetaMissing { signature, tx }) => {
+                    trace.record_cu_consumed(*signature, tx.meta.as_ref().and_then(|m| m.compute_units_consumed));
+                }
+                Err(_) => {}
+            }
             trace.finish(res.as_ref().ok().map(|(sig, _)| *sig));
         }
         res
