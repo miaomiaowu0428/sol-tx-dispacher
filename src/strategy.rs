@@ -12,6 +12,7 @@
 
 use crate::{
     CostConfig, CostTxConfig, SendContext, SendRoute, TipStrategy, TxDispacher, fire::fire_client, fire::fire_v1_client,
+    fire::spawn_fire_v1_client,
 };
 use grpc_client::TransactionFormat;
 use hashbrown::HashSet;
@@ -164,6 +165,21 @@ fn tip_only_tip(strategy: Option<TipStrategy>, platform_min: u64) -> u64 {
     }
 }
 
+/// 等待一批并行 build 任务，收集成功 build 出来的签名。
+///
+/// 任务内部只做 build + 提交发送任务，所以这里的 await 不会等 HTTP 响应。
+async fn join_v1_builds(handles: Vec<tokio::task::JoinHandle<Option<Signature>>>, sigs: &mut HashSet<Signature>) {
+    for h in handles {
+        match h.await {
+            Ok(Some(sig)) => {
+                sigs.insert(sig);
+            }
+            Ok(None) => {}
+            Err(e) => log::error!("[par-v1] build task join failed: {e}"),
+        }
+    }
+}
+
 // ── Temporal 注入点 ───────────────────────────────────────────────────────────
 
 /// **非 Harmonic 场景**下给 Temporal 的 tip 策略：`None` → `fire_client` 不写 tip 值，
@@ -258,7 +274,7 @@ async fn harmonic_mode<O: SlotOracle>(
                 &harmonic_cu,
                 &ctx.alt,
                 ctx.fired.as_ref(),
-                    ctx.trace.as_ref(),
+                ctx.trace.as_ref(),
                 Some(&*MEMO_TAG),
                 &mut sigs,
             );
@@ -909,7 +925,7 @@ async fn tip_only_auto<O: SlotOracle>(
             &(Some(cu_limit), Some(cu_price)),
             &ctx.alt,
             ctx.fired.as_ref(),
-                    ctx.trace.as_ref(),
+            ctx.trace.as_ref(),
             Some(&*MEMO_TAG),
             &mut sigs,
         );
@@ -1006,7 +1022,8 @@ async fn fire_all_parallel(
                 // build 在 spawn 出来的 task 里做，task-local 不会继承 —— 必须显式带过去，
                 // 否则会「用 alt key 算 tip / 用默认 key 建交易并发送」，而且无声无息。
                 let key_profile = crate::channel_pool::current_key_profile();
-                handles.push(tokio::spawn(crate::channel_pool::with_optional_key_profile(
+                handles.push(tokio::spawn(crate::channel_pool::with_send_scope(
+                    region,
                     key_profile.clone(),
                     async move {
                         let memo_ref: Option<&str> = memo.as_deref();
@@ -1155,7 +1172,7 @@ async fn tip_only_harmonic<O: SlotOracle>(
                 &harmonic_cu,
                 &ctx.alt,
                 ctx.fired.as_ref(),
-                    ctx.trace.as_ref(),
+                ctx.trace.as_ref(),
                 Some(&*MEMO_TAG),
                 &mut sigs,
             );
@@ -1374,6 +1391,8 @@ async fn harmonic_mode_v1<O: SlotOracle>(
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
     let mut sigs = HashSet::new();
+    let ixs = Arc::new(ixs.to_vec());
+    let mut handles = Vec::new();
     let V1TxConfig {
         compute_unit_limit,
         loaded_accounts_data_size_limit,
@@ -1396,15 +1415,15 @@ async fn harmonic_mode_v1<O: SlotOracle>(
             if let Some(c) = &$client_opt {
                 let min = c.as_ref().get_min_tip_amount();
                 let tip = opt_tip($tip, min);
-                fire_v1_client(
-                    c,
-                    ixs,
-                    ctx,
+                handles.push(spawn_fire_v1_client(
+                    Arc::clone(c),
+                    Arc::clone(&ixs),
+                    ctx.clone(),
                     tip,
                     cfg_no_price,
                     Some(memo.unwrap_or(&*MEMO_TAG)),
-                    &mut sigs,
-                );
+                    1,
+                ));
             }
         };
     }
@@ -1425,13 +1444,18 @@ async fn harmonic_mode_v1<O: SlotOracle>(
             loaded_accounts_data_size_limit,
             heap_size,
         };
-        // tip=None，uses_tip_transfer()=false 保证不生成 SOL 转账指令
-        for i in 0..HARMONIC_FIRE_TIMES {
-            fire_v1_client(c, ixs, ctx, None, harmonic_cfg, Some(memo.unwrap_or(&*MEMO_TAG)), &mut sigs);
-            if i + 1 < HARMONIC_FIRE_TIMES {
-                log::debug!("[harmonic_mode_v1] 第 {}/{} 遍投递", i + 1, HARMONIC_FIRE_TIMES);
-            }
-        }
+        // tip=None，uses_tip_transfer()=false 保证不生成 SOL 转账指令。
+        // 三遍投递用的是同一笔已签名交易（nonce 固定、无 tip、无随机地址），
+        // 所以只 build/sign 一次，再并发 send 3 次。
+        handles.push(spawn_fire_v1_client(
+            Arc::clone(c),
+            Arc::clone(&ixs),
+            ctx.clone(),
+            None,
+            harmonic_cfg,
+            Some(memo.unwrap_or(&*MEMO_TAG)),
+            HARMONIC_FIRE_TIMES,
+        ));
     }
 
     #[cfg(feature = "astralane_quic")]
@@ -1473,6 +1497,7 @@ async fn harmonic_mode_v1<O: SlotOracle>(
     #[cfg(feature = "jito")]
     fire_v1_no_price!(d.jito, tip: tip_strategy);
 
+    join_v1_builds(handles, &mut sigs).await;
     confirm_tx(rx, sigs, timeout_secs).await
 }
 
@@ -1490,6 +1515,8 @@ async fn jito_mode_v1<O: SlotOracle>(
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
     let mut sigs = HashSet::new();
+    let ixs = Arc::new(ixs.to_vec());
+    let mut handles = Vec::new();
     let cfg_no_price = V1TxConfig {
         priority_fee: None,
         ..config
@@ -1505,15 +1532,15 @@ async fn jito_mode_v1<O: SlotOracle>(
             if let Some(c) = &$client_opt {
                 let min = c.as_ref().get_min_tip_amount();
                 let tip = opt_tip($tip, min);
-                fire_v1_client(
-                    c,
-                    ixs,
-                    ctx,
+                handles.push(spawn_fire_v1_client(
+                    Arc::clone(c),
+                    Arc::clone(&ixs),
+                    ctx.clone(),
                     tip,
                     cfg_no_price,
                     Some(memo.unwrap_or(&*MEMO_TAG)),
-                    &mut sigs,
-                );
+                    1,
+                ));
             }
         };
     }
@@ -1536,6 +1563,7 @@ async fn jito_mode_v1<O: SlotOracle>(
     #[cfg(feature = "jito")]
     fire_v1_tip_only!(d.jito);
 
+    join_v1_builds(handles, &mut sigs).await;
     confirm_tx(rx, sigs, timeout_secs).await
 }
 
@@ -1557,6 +1585,8 @@ async fn fallback_mode_v1<O: SlotOracle>(
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
     let mut sigs = HashSet::new();
+    let ixs = Arc::new(ixs.to_vec());
+    let mut handles = Vec::new();
     // 带 price 那笔：priority_fee 用调用方传入值
     let cfg_with_price = config;
     // 纯 tip 那笔（**不带**保底 gas）：priority_fee = None
@@ -1587,15 +1617,15 @@ async fn fallback_mode_v1<O: SlotOracle>(
             if let Some(c) = &$client_opt {
                 let min = c.as_ref().get_min_tip_amount();
                 let tip = opt_tip($tip, min);
-                fire_v1_client(
-                    c,
-                    ixs,
-                    ctx,
+                handles.push(spawn_fire_v1_client(
+                    Arc::clone(c),
+                    Arc::clone(&ixs),
+                    ctx.clone(),
                     tip,
                     cfg_with_price,
                     Some(memo.unwrap_or(&*MEMO_TAG)),
-                    &mut sigs,
-                );
+                    1,
+                ));
             }
         };
     }
@@ -1606,24 +1636,24 @@ async fn fallback_mode_v1<O: SlotOracle>(
                 let min = c.as_ref().get_min_tip_amount();
                 let t1 = opt_tip($tip1, min);
                 let t2 = opt_tip($tip2, min);
-                fire_v1_client(
-                    c,
-                    ixs,
-                    ctx,
+                handles.push(spawn_fire_v1_client(
+                    Arc::clone(c),
+                    Arc::clone(&ixs),
+                    ctx.clone(),
                     t1,
                     cfg_with_price,
                     Some(memo.unwrap_or(&*MEMO_TAG)),
-                    &mut sigs,
-                );
-                fire_v1_client(
-                    c,
-                    ixs,
-                    ctx,
+                    1,
+                ));
+                handles.push(spawn_fire_v1_client(
+                    Arc::clone(c),
+                    Arc::clone(&ixs),
+                    ctx.clone(),
                     t2,
                     cfg_tip_leg,
                     Some(memo.unwrap_or(&*MEMO_TAG)),
-                    &mut sigs,
-                );
+                    1,
+                ));
             }
         };
     }
@@ -1633,15 +1663,15 @@ async fn fallback_mode_v1<O: SlotOracle>(
             if let Some(c) = &$client_opt {
                 let min = c.as_ref().get_min_tip_amount();
                 let tip = opt_tip($tip, min);
-                fire_v1_client(
-                    c,
-                    ixs,
-                    ctx,
+                handles.push(spawn_fire_v1_client(
+                    Arc::clone(c),
+                    Arc::clone(&ixs),
+                    ctx.clone(),
                     tip,
                     cfg_no_price,
                     Some(memo.unwrap_or(&*MEMO_TAG)),
-                    &mut sigs,
-                );
+                    1,
+                ));
             }
         };
     }
@@ -1725,6 +1755,7 @@ async fn fallback_mode_v1<O: SlotOracle>(
     #[cfg(not(feature = "syncro"))]
     let _ = add_syncro;
 
+    join_v1_builds(handles, &mut sigs).await;
     confirm_tx(rx, sigs, timeout_secs).await
 }
 
@@ -1846,6 +1877,8 @@ async fn fallback_cost_mode_v1<O: SlotOracle>(
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
     let mut sigs = HashSet::new();
+    let ixs = Arc::new(ixs.to_vec());
+    let mut handles = Vec::new();
 
     // 带 price 那笔：cost 全额 → priority_fee
     let cfg_with_price = config.as_fee_config();
@@ -1861,15 +1894,15 @@ async fn fallback_cost_mode_v1<O: SlotOracle>(
             if let Some(c) = &$client_opt {
                 let min = c.as_ref().get_min_tip_amount();
                 let tip = opt_tip(with_price_tip, min);
-                fire_v1_client(
-                    c,
-                    ixs,
-                    ctx,
+                handles.push(spawn_fire_v1_client(
+                    Arc::clone(c),
+                    Arc::clone(&ixs),
+                    ctx.clone(),
                     tip,
                     cfg_with_price,
                     Some(memo.unwrap_or(&*MEMO_TAG)),
-                    &mut sigs,
-                );
+                    1,
+                ));
             }
         };
     }
@@ -1885,24 +1918,24 @@ async fn fallback_cost_mode_v1<O: SlotOracle>(
                 let min = c.as_ref().get_min_tip_amount();
                 let t1 = opt_tip($tip1, min);
                 let t2 = opt_tip($tip2, min);
-                fire_v1_client(
-                    c,
-                    ixs,
-                    ctx,
+                handles.push(spawn_fire_v1_client(
+                    Arc::clone(c),
+                    Arc::clone(&ixs),
+                    ctx.clone(),
                     t1,
                     cfg_with_price,
                     Some(memo.unwrap_or(&*MEMO_TAG)),
-                    &mut sigs,
-                );
-                fire_v1_client(
-                    c,
-                    ixs,
-                    ctx,
+                    1,
+                ));
+                handles.push(spawn_fire_v1_client(
+                    Arc::clone(c),
+                    Arc::clone(&ixs),
+                    ctx.clone(),
                     t2,
                     cfg_no_price,
                     Some(memo.unwrap_or(&*MEMO_TAG)),
-                    &mut sigs,
-                );
+                    1,
+                ));
             }
         };
     }
@@ -1912,15 +1945,15 @@ async fn fallback_cost_mode_v1<O: SlotOracle>(
             if let Some(c) = &$client_opt {
                 let min = c.as_ref().get_min_tip_amount();
                 let tip = opt_tip(no_price_tip, min);
-                fire_v1_client(
-                    c,
-                    ixs,
-                    ctx,
+                handles.push(spawn_fire_v1_client(
+                    Arc::clone(c),
+                    Arc::clone(&ixs),
+                    ctx.clone(),
                     tip,
                     cfg_no_price,
                     Some(memo.unwrap_or(&*MEMO_TAG)),
-                    &mut sigs,
-                );
+                    1,
+                ));
             }
         };
     }
@@ -1981,6 +2014,7 @@ async fn fallback_cost_mode_v1<O: SlotOracle>(
     #[cfg(not(feature = "syncro"))]
     let _ = add_syncro;
 
+    join_v1_builds(handles, &mut sigs).await;
     confirm_tx(rx, sigs, timeout_secs).await
 }
 
@@ -2076,7 +2110,8 @@ async fn fire_all_parallel_v1(
                 let slot = crate::region_pool::current_slot();
                 let key_profile = crate::channel_pool::current_key_profile();
                 let trace = ctx.trace.clone();
-                handles.push(tokio::spawn(crate::channel_pool::with_optional_key_profile(
+                handles.push(tokio::spawn(crate::channel_pool::with_send_scope(
+                    region,
                     key_profile.clone(),
                     async move {
                         let memo_ref: Option<&str> = memo.as_deref();
@@ -2115,20 +2150,13 @@ async fn fire_all_parallel_v1(
                                     let send_clock_start = trace.as_ref().map(|t| t.clock().now());
                                     let timing_hook = trace.as_ref().map(|trace| {
                                         let trace = trace.clone();
-                                        std::sync::Arc::new(move |elapsed: std::time::Duration| {
-                                            trace.record_send(sig, elapsed)
-                                        })
+                                        std::sync::Arc::new(move |elapsed: std::time::Duration| trace.record_send(sig, elapsed))
                                             as sol_tx_send::http_timing::SendTimingHook
                                     });
-                                    let send_fut = crate::channel_pool::with_send_scope(
-                                        region,
-                                        key_profile_for_send,
-                                        sender.send_tx(&tx),
-                                    );
+                                    let send_fut =
+                                        crate::channel_pool::with_send_scope(region, key_profile_for_send, sender.send_tx(&tx));
                                     let res = match timing_hook {
-                                        Some(hook) => {
-                                            sol_tx_send::http_timing::with_send_timing_hook(Some(hook), send_fut).await
-                                        }
+                                        Some(hook) => sol_tx_send::http_timing::with_send_timing_hook(Some(hook), send_fut).await,
                                         None => send_fut.await,
                                     };
                                     if let Some(trace) = &trace {
@@ -2233,13 +2261,23 @@ pub(crate) async fn dispatch_cheap_v1<O: SlotOracle>(
 ) -> anyhow::Result<(Signature, TransactionFormat)> {
     let rx = tx_result_channel::subscribe();
     let mut sigs = HashSet::new();
+    let ixs = Arc::new(ixs.to_vec());
+    let mut handles = Vec::new();
 
     macro_rules! fire_v1_cheap {
         ($client_opt:expr $(,)?) => {
             if let Some(c) = &$client_opt {
                 let min = c.as_ref().get_min_tip_amount();
                 let tip = opt_tip(tip_strategy, min);
-                fire_v1_client(c, ixs, ctx, tip, config, Some(&*MEMO_TAG), &mut sigs);
+                handles.push(spawn_fire_v1_client(
+                    Arc::clone(c),
+                    Arc::clone(&ixs),
+                    ctx.clone(),
+                    tip,
+                    config,
+                    Some(&*MEMO_TAG),
+                    1,
+                ));
             }
         };
     }
@@ -2261,6 +2299,7 @@ pub(crate) async fn dispatch_cheap_v1<O: SlotOracle>(
     #[cfg(feature = "jito")]
     fire_v1_cheap!(d.jito);
 
+    join_v1_builds(handles, &mut sigs).await;
     confirm_tx(rx, sigs, timeout_secs).await.map_err(anyhow::Error::new)
 }
 
