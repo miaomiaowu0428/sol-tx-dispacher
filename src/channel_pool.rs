@@ -55,13 +55,11 @@
 //! `alt_key_profile_does_not_change_keep_alive_targets` 锁住这一点。
 
 use crate::region_pool::RegionPool;
-use sol_tx_send::platform_clients::{
-    BuildTx, BuildV0Tx, BuildV1Tx, BundleSender, PlatformName, Region, SendTx,
-};
+use hashbrown::HashMap;
+use sol_tx_send::platform_clients::{BuildTx, BuildV0Tx, BuildV1Tx, BundleSender, PlatformName, Region, SendTx};
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
 use solana_sdk::transaction::VersionedTransaction;
-use hashbrown::HashMap;
 use std::fmt::{self, Display};
 use std::future::Future;
 use std::sync::Arc;
@@ -313,15 +311,9 @@ impl<C: BundleSender> BundleSender for ChannelPool<C> {
     }
 }
 
-impl<C> BuildV0Tx for ChannelPool<C> where
-    C: BuildV0Tx + BuildTx + SendTx + Display + Sync + Send + 'static
-{
-}
+impl<C> BuildV0Tx for ChannelPool<C> where C: BuildV0Tx + BuildTx + SendTx + Display + Sync + Send + 'static {}
 
-impl<C> BuildV1Tx for ChannelPool<C> where
-    C: BuildV1Tx + BuildTx + SendTx + Display + Sync + Send + 'static
-{
-}
+impl<C> BuildV1Tx for ChannelPool<C> where C: BuildV1Tx + BuildTx + SendTx + Display + Sync + Send + 'static {}
 
 #[cfg(test)]
 mod tests {

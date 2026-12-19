@@ -37,14 +37,14 @@
 //!   实测落在 1.07ms（p99 1.35ms），更短的周期会被内核直接吞掉。
 //! - 这是实验件：先 dry-run 一晚看清楚再决定要不要常开。
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use solana_sdk::{
     hash::Hash,
     instruction::{AccountMeta, Instruction},
-    message::{v0::Message as V0Message, VersionedMessage},
+    message::{VersionedMessage, v0::Message as V0Message},
     pubkey::Pubkey,
     signature::{Keypair, Signer},
     transaction::VersionedTransaction,
@@ -124,7 +124,12 @@ fn cfg_from_env() -> Option<WarmCfg> {
     if cores.is_empty() {
         return None;
     }
-    Some(WarmCfg { mode, period: Duration::from_micros(period_us), ab_secs, cores })
+    Some(WarmCfg {
+        mode,
+        period: Duration::from_micros(period_us),
+        ab_secs,
+        cores,
+    })
 }
 
 /// 生成一笔「形状和真实交易差不多」的 dummy 交易并签名。
@@ -211,11 +216,7 @@ pub fn spawn_from_env() -> Option<Warmer> {
                             next = now;
                         }
                         if let Some((n, p50, max)) = window.maybe_report() {
-                            log::info!(
-                                "[warm] core={cpu} n={n} build_p50={:.1}us build_max={:.1}us",
-                                p50,
-                                max
-                            );
+                            log::info!("[warm] core={cpu} n={n} build_p50={:.1}us build_max={:.1}us", p50, max);
                         }
                     }
                 })
@@ -270,7 +271,11 @@ struct Window {
 
 impl Window {
     fn new(span: Duration) -> Self {
-        Self { span, start: Instant::now(), samples: Vec::with_capacity(70_000) }
+        Self {
+            span,
+            start: Instant::now(),
+            samples: Vec::with_capacity(70_000),
+        }
     }
     fn push(&mut self, d: Duration) {
         self.samples.push(d);

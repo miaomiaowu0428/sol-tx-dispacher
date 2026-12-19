@@ -18,8 +18,8 @@
 //! dispatcher 在 `resolve_route` 之后挑选 `RegionPool` 里的 client 实例。
 
 use anyhow::{Context, Result};
-use sol_tx_send::platform_clients::Region;
 use hashbrown::HashSet;
+use sol_tx_send::platform_clients::Region;
 
 /// 内嵌的默认计划（`config/RegionPlan.toml`，编译期打进二进制）。
 pub const DEFAULT_PLAN: &str = include_str!("../config/RegionPlan.toml");
@@ -102,8 +102,7 @@ impl RegionPlan {
     pub fn load() -> Result<Self> {
         match std::env::var(PLAN_PATH_ENV) {
             Ok(path) if !path.trim().is_empty() => {
-                let src = std::fs::read_to_string(&path)
-                    .with_context(|| format!("读取 {PLAN_PATH_ENV}={path} 失败"))?;
+                let src = std::fs::read_to_string(&path).with_context(|| format!("读取 {PLAN_PATH_ENV}={path} 失败"))?;
                 Self::parse(&src).with_context(|| format!("解析 {path} 失败"))
             }
             _ => Self::parse(DEFAULT_PLAN).context("解析内嵌 RegionPlan 失败"),
@@ -124,10 +123,7 @@ impl RegionPlan {
         for profile in &self.profiles {
             let own = profile.own_region;
             anyhow::ensure!(own != Region::Unknown, "profile 的 own_region 不能是 Unknown");
-            anyhow::ensure!(
-                own_regions.insert(own),
-                "own_region {own} 出现了多个 profile"
-            );
+            anyhow::ensure!(own_regions.insert(own), "own_region {own} 出现了多个 profile");
             anyhow::ensure!(!profile.fanout.is_empty(), "profile {own} 的 fanout 为空");
             anyhow::ensure!(
                 profile.fanout.contains(&own),
@@ -153,9 +149,7 @@ impl RegionPlan {
         match self.profile_for(own) {
             Some(p) => p.clone(),
             None => {
-                log::warn!(
-                    "[RegionPlan] 没有 own_region={own} 的 profile，退化为只开本机地区"
-                );
+                log::warn!("[RegionPlan] 没有 own_region={own} 的 profile，退化为只开本机地区");
                 RegionProfile::single(own)
             }
         }
@@ -229,7 +223,13 @@ pub fn geo_to_region(geo: &str) -> Region {
         return Region::Singapore;
     }
     // 北美
-    if s.contains("newark") || s.contains("new york") || s.contains("sterling") || s.contains("leesburg") || s.contains("boardman") || s.contains("secaucus") {
+    if s.contains("newark")
+        || s.contains("new york")
+        || s.contains("sterling")
+        || s.contains("leesburg")
+        || s.contains("boardman")
+        || s.contains("secaucus")
+    {
         return Region::NewYork;
     }
     if s.contains("salt lake") || s.contains("bluffdale") {

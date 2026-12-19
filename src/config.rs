@@ -67,11 +67,11 @@
 //!   单地区（本机），多地区会引入重连/预热问题；
 //! - **Harmonic**：gRPC 多端点广播，天然没有「选一个入口」的概念。
 
+use crate::TxDispacher;
 use crate::channel_pool::{ChannelPool, KeyProfile};
 use crate::region_plan::RegionPlan;
 use crate::region_plan::RegionProfile;
 use crate::region_pool::RegionPool;
-use crate::TxDispacher;
 use sol_slot_leader::SlotOracle;
 use sol_tx_send::constants::REGION;
 
@@ -363,35 +363,38 @@ impl<O: SlotOracle> TxDispacher<O> {
         #[cfg(feature = "everstake_quic")]
         if let Some(keypair_b58) = env_key("EVER_STAKE_QUIC_KEYPAIR") {
             match solana_sdk::signature::Keypair::try_from_base58_string(&keypair_b58) {
-                Ok(keypair) => match sol_tx_send::platform_clients::ever_stake_quic::EverStakeQuic::init_with(&keypair, own).await {
-                    Ok(c) => {
-                        let mut channels = ChannelPool::single(own, c);
-                        for p in &key_profiles {
-                            let Some(alt_b58) = env_key(&profile_env("EVER_STAKE_QUIC_KEYPAIR", p)) else {
-                                continue;
-                            };
-                            let alt_kp = match solana_sdk::signature::Keypair::try_from_base58_string(&alt_b58) {
-                                Ok(kp) => kp,
-                                Err(e) => {
-                                    log::warn!(
-                                        "[TxDispacher] key profile {} 的 EVER_STAKE_QUIC_KEYPAIR 解析失败，跳过该 profile: {e}",
-                                        p
-                                    );
+                Ok(keypair) => {
+                    match sol_tx_send::platform_clients::ever_stake_quic::EverStakeQuic::init_with(&keypair, own).await {
+                        Ok(c) => {
+                            let mut channels = ChannelPool::single(own, c);
+                            for p in &key_profiles {
+                                let Some(alt_b58) = env_key(&profile_env("EVER_STAKE_QUIC_KEYPAIR", p)) else {
                                     continue;
+                                };
+                                let alt_kp = match solana_sdk::signature::Keypair::try_from_base58_string(&alt_b58) {
+                                    Ok(kp) => kp,
+                                    Err(e) => {
+                                        log::warn!(
+                                            "[TxDispacher] key profile {} 的 EVER_STAKE_QUIC_KEYPAIR 解析失败，跳过该 profile: {e}",
+                                            p
+                                        );
+                                        continue;
+                                    }
+                                };
+                                match sol_tx_send::platform_clients::ever_stake_quic::EverStakeQuic::init_with(&alt_kp, own).await
+                                {
+                                    Ok(ac) => channels.insert_alt(p.clone(), RegionPool::single(own, ac)),
+                                    Err(e) => log::warn!(
+                                        "[TxDispacher] key profile {} 的 EverStakeQuic 初始化失败，跳过该 profile: {e}",
+                                        p
+                                    ),
                                 }
-                            };
-                            match sol_tx_send::platform_clients::ever_stake_quic::EverStakeQuic::init_with(&alt_kp, own).await {
-                                Ok(ac) => channels.insert_alt(p.clone(), RegionPool::single(own, ac)),
-                                Err(e) => log::warn!(
-                                    "[TxDispacher] key profile {} 的 EverStakeQuic 初始化失败，跳过该 profile: {e}",
-                                    p
-                                ),
                             }
+                            b = b.everstake_quic_pool(channels);
                         }
-                        b = b.everstake_quic_pool(channels);
+                        Err(e) => log::warn!("[TxDispacher] EverStakeQuic 初始化失败，跳过: {e}"),
                     }
-                    Err(e) => log::warn!("[TxDispacher] EverStakeQuic 初始化失败，跳过: {e}"),
-                },
+                }
                 Err(e) => log::warn!("[TxDispacher] EVER_STAKE_QUIC_KEYPAIR 解析失败，跳过: {e}"),
             }
         }
@@ -451,11 +454,8 @@ impl<O: SlotOracle> TxDispacher<O> {
         // 声明了 profile、但一个 `<ENV>_<PROFILE>` 都没配到 → 运行时用它会**静默回退
         // 默认 key**（稀疏覆盖的代价）。这里提前告警，避免「以为换了 key 其实没换」。
         if !key_profiles.is_empty() {
-            let registered: hashbrown::HashSet<String> = d
-                .channels()
-                .iter()
-                .flat_map(|c| c.key_profiles.iter().cloned())
-                .collect();
+            let registered: hashbrown::HashSet<String> =
+                d.channels().iter().flat_map(|c| c.key_profiles.iter().cloned()).collect();
             for p in &key_profiles {
                 if !registered.contains(p.as_str()) {
                     log::warn!(

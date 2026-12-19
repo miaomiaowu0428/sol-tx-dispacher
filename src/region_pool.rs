@@ -24,13 +24,11 @@
 //! 阿姆斯特丹）。这里**不做去重**：多开一个 client 的代价可以忽略，而去重会引入
 //! 「一个实例要服务多个目标地区」的映射表，热路径查表更复杂、也更容易出错。
 
-use sol_tx_send::platform_clients::{
-    BuildTx, BuildV0Tx, BuildV1Tx, BundleSender, PlatformName, Region, SendTx,
-};
+use hashbrown::HashMap;
+use sol_tx_send::platform_clients::{BuildTx, BuildV0Tx, BuildV1Tx, BundleSender, PlatformName, Region, SendTx};
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
 use solana_sdk::transaction::VersionedTransaction;
-use hashbrown::HashMap;
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -80,9 +78,7 @@ impl<T> RegionPool<T> {
         let mut clients: HashMap<Region, Arc<T>> = HashMap::new();
         clients.insert(own, Arc::new(make(own)));
         for region in &profile.fanout {
-            clients
-                .entry(*region)
-                .or_insert_with(|| Arc::new(make(*region)));
+            clients.entry(*region).or_insert_with(|| Arc::new(make(*region)));
         }
         Self { own, clients }
     }
@@ -202,15 +198,9 @@ impl<T: BundleSender> BundleSender for RegionPool<T> {
 }
 
 // `BuildV0Tx` / `BuildV1Tx` 的方法体都是默认实现，这里只是把 trait 接上去。
-impl<T> BuildV0Tx for RegionPool<T> where
-    T: BuildV0Tx + BuildTx + SendTx + Display + Sync + Send + 'static
-{
-}
+impl<T> BuildV0Tx for RegionPool<T> where T: BuildV0Tx + BuildTx + SendTx + Display + Sync + Send + 'static {}
 
-impl<T> BuildV1Tx for RegionPool<T> where
-    T: BuildV1Tx + BuildTx + SendTx + Display + Sync + Send + 'static
-{
-}
+impl<T> BuildV1Tx for RegionPool<T> where T: BuildV1Tx + BuildTx + SendTx + Display + Sync + Send + 'static {}
 
 #[cfg(test)]
 mod tests {

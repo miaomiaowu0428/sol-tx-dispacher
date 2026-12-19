@@ -1,4 +1,3 @@
-
 //! 构建/签名热路径的延迟诊断（默认 #[ignore]，不影响正常 cargo test）。
 //!
 //! 跑法：
@@ -16,18 +15,18 @@
 //! - 拆分看：compile（组消息/哈希/排序）冷 13.5µs -> 热 1.4µs（10x），
 //!   sign（ed25519）冷 28µs -> 热 16µs（1.8x），两半各背一半。
 
-use sol_tx_send::platform_clients::{jito::Jito, BuildV0Tx, HashParam};
+use sol_tx_send::platform_clients::{BuildV0Tx, HashParam, jito::Jito};
 use solana_sdk::{
     hash::Hash,
     instruction::{AccountMeta, Instruction},
-    message::{v0::Message as V0Message, VersionedMessage},
+    message::{VersionedMessage, v0::Message as V0Message},
     pubkey::Pubkey,
     signature::{Keypair, Signer},
     transaction::VersionedTransaction,
 };
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -184,32 +183,50 @@ fn build_latency() {
 
     println!("\n=== B. 空闲 100ms 后，各种“预热”能否救回来 ===");
     idle_rounds("(1) 不做任何预热", Duration::from_millis(100), 21, |_| {}, logged);
-    idle_rounds("(2) 同线程先丢弃构建 1 笔", Duration::from_millis(100), 21, |f| {
-        build_full(f);
-    }, logged);
-    idle_rounds("(3) 同线程只做一次小分配", Duration::from_millis(100), 21, |_| {
-        std::hint::black_box(vec![0u8; 1024]);
-    }, logged);
-    idle_rounds("(4) 同线程空转 ~100µs", Duration::from_millis(100), 21, |_| {
-        let t = Instant::now();
-        while t.elapsed() < Duration::from_micros(100) {
-            std::hint::spin_loop();
-        }
-    }, logged);
+    idle_rounds(
+        "(2) 同线程先丢弃构建 1 笔",
+        Duration::from_millis(100),
+        21,
+        |f| {
+            build_full(f);
+        },
+        logged,
+    );
+    idle_rounds(
+        "(3) 同线程只做一次小分配",
+        Duration::from_millis(100),
+        21,
+        |_| {
+            std::hint::black_box(vec![0u8; 1024]);
+        },
+        logged,
+    );
+    idle_rounds(
+        "(4) 同线程空转 ~100µs",
+        Duration::from_millis(100),
+        21,
+        |_| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_micros(100) {
+                std::hint::spin_loop();
+            }
+        },
+        logged,
+    );
 
     println!("\n=== C. 后台签名线程（就是“每秒签一笔不发”的方案；整进程已 taskset 到 1 核）===");
     for period in [Duration::from_secs(1), Duration::from_millis(10)] {
         let f = fixture();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = Arc::clone(&stop);
-        let (client, payer, ixs, hash) = (
-            f.client.clone(),
-            Arc::clone(&f.payer),
-            f.ixs.clone(),
-            f.hash.clone(),
-        );
+        let (client, payer, ixs, hash) = (f.client.clone(), Arc::clone(&f.payer), f.ixs.clone(), f.hash.clone());
         let h = std::thread::spawn(move || {
-            let g = Fx { client, payer, ixs, hash };
+            let g = Fx {
+                client,
+                payer,
+                ixs,
+                hash,
+            };
             while !stop2.load(Ordering::Relaxed) {
                 build_full(&g);
                 std::thread::sleep(period);
@@ -350,7 +367,13 @@ fn warm_period() {
         }
     });
     std::thread::sleep(Duration::from_millis(200));
-    warmer_cpu.store({ let c = warmer_cpu.load(Ordering::Relaxed); c }, Ordering::Relaxed);
+    warmer_cpu.store(
+        {
+            let c = warmer_cpu.load(Ordering::Relaxed);
+            c
+        },
+        Ordering::Relaxed,
+    );
 
     let mut rows: Vec<(f64, f64)> = Vec::new();
     for _ in 0..41 {
@@ -380,4 +403,3 @@ fn warm_period() {
         println!("  有 warmer: {name:<15} n={n:>2}  p50={:>6.1}µs", med_of(&mut v));
     }
 }
-

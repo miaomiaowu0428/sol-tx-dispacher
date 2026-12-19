@@ -241,6 +241,7 @@ fn v1_bundle_respects_max_txs_limit() {
 
     let err = b
         .append(&[dummy_ix()], &[payer.as_ref()], &None, &hash, V1TxConfig::default(), None)
-        .err().expect("第 6 笔应被拒");
+        .err()
+        .expect("第 6 笔应被拒");
     assert!(err.msg.contains("bundle full"), "错误信息应说明 bundle 已满: {}", err.msg);
 }
