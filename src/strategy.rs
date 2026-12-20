@@ -1428,6 +1428,33 @@ async fn harmonic_mode_v1<O: SlotOracle>(
         };
     }
 
+    macro_rules! fire_v1_no_price_inline {
+        ($client_opt:expr, tip: $tip:expr $(,)?) => {
+            if let Some(c) = &$client_opt {
+                let min = c.as_ref().get_min_tip_amount();
+                let tip = opt_tip($tip, min);
+                fire_v1_client(
+                    c,
+                    ixs.as_slice(),
+                    ctx,
+                    tip,
+                    cfg_no_price,
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
+                    &mut sigs,
+                );
+            }
+        };
+    }
+
+    // 优先平台：NodeOneQuic + Astralane HTTP 先同步 build 并立即 spawn send。
+    #[cfg(feature = "nodeone_quic")]
+    fire_v1_no_price_inline!(d.nodeone_quic, tip: tip_strategy);
+    // 先让 NodeOneQuic 的 send 拿到一次调度，再 build Astralane。
+    tokio::task::yield_now().await;
+    #[cfg(feature = "astralane")]
+    fire_v1_no_price_inline!(d.astralane, tip: tip_strategy);
+    tokio::task::yield_now().await;
+
     // Harmonic：tip_strategy → priority_fee（**总额，不除 cu_limit**）
     //
     // ⚠️ **重复发 [`HARMONIC_FIRE_TIMES`] 遍** —— 策略组经验：Harmonic 单次投递
@@ -1460,8 +1487,6 @@ async fn harmonic_mode_v1<O: SlotOracle>(
 
     #[cfg(feature = "astralane_quic")]
     fire_v1_no_price!(d.astralane_quic, tip: tip_09);
-    #[cfg(feature = "nodeone_quic")]
-    fire_v1_no_price!(d.nodeone_quic, tip: tip_strategy);
     // Temporal 在 **Harmonic 场景**吃指定 tip（×0.9），这是注入点保留的唯一路径
     #[cfg(feature = "temporal")]
     fire_v1_no_price!(d.temporal, tip: tip_09);
@@ -1474,8 +1499,6 @@ async fn harmonic_mode_v1<O: SlotOracle>(
     fire_v1_no_price!(d.flash_block, tip: tip_strategy);
     #[cfg(feature = "flash_block_quic")]
     fire_v1_no_price!(d.flash_block_quic, tip: tip_strategy);
-    #[cfg(feature = "astralane")]
-    fire_v1_no_price!(d.astralane, tip: tip_strategy);
     #[cfg(feature = "nodeone")]
     fire_v1_no_price!(d.nodeone, tip: tip_strategy);
     #[cfg(feature = "blockrazor")]
@@ -1545,12 +1568,37 @@ async fn jito_mode_v1<O: SlotOracle>(
         };
     }
 
+    macro_rules! fire_v1_tip_only_inline {
+        ($client_opt:expr $(,)?) => {
+            fire_v1_tip_only_inline!($client_opt, tip_strategy)
+        };
+        ($client_opt:expr, $tip:expr $(,)?) => {
+            if let Some(c) = &$client_opt {
+                let min = c.as_ref().get_min_tip_amount();
+                let tip = opt_tip($tip, min);
+                fire_v1_client(
+                    c,
+                    ixs.as_slice(),
+                    ctx,
+                    tip,
+                    cfg_no_price,
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
+                    &mut sigs,
+                );
+            }
+        };
+    }
+
+    // 优先平台：NodeOneQuic + Astralane HTTP 先同步 build 并立即 spawn send。
+    #[cfg(feature = "nodeone_quic")]
+    fire_v1_tip_only_inline!(d.nodeone_quic);
+    tokio::task::yield_now().await;
+    #[cfg(feature = "astralane")]
+    fire_v1_tip_only_inline!(d.astralane);
+    tokio::task::yield_now().await;
+
     #[cfg(feature = "astralane_quic")]
     fire_v1_tip_only!(d.astralane_quic);
-    #[cfg(feature = "nodeone_quic")]
-    fire_v1_tip_only!(d.nodeone_quic);
-    #[cfg(feature = "astralane")]
-    fire_v1_tip_only!(d.astralane);
     #[cfg(feature = "flash_block")]
     fire_v1_tip_only!(d.flash_block);
     #[cfg(feature = "flash_block_quic")]
@@ -1676,6 +1724,53 @@ async fn fallback_mode_v1<O: SlotOracle>(
         };
     }
 
+    macro_rules! fire_v1_both_inline {
+        ($client_opt:expr, with_price: $tip1:expr, no_price: $tip2:expr $(,)?) => {
+            if let Some(c) = &$client_opt {
+                let min = c.as_ref().get_min_tip_amount();
+                let t1 = opt_tip($tip1, min);
+                let t2 = opt_tip($tip2, min);
+                fire_v1_client(
+                    c,
+                    ixs.as_slice(),
+                    ctx,
+                    t1,
+                    cfg_with_price,
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
+                    &mut sigs,
+                );
+                fire_v1_client(
+                    c,
+                    ixs.as_slice(),
+                    ctx,
+                    t2,
+                    cfg_tip_leg,
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
+                    &mut sigs,
+                );
+            }
+        };
+    }
+
+    // 优先平台：NodeOneQuic + Astralane HTTP 先同步 build，各自 build 完立刻
+    // spawn send；不等发送完成，确保高成功率通道拿到最低首响。
+    #[cfg(feature = "nodeone_quic")]
+    fire_v1_both_inline!(
+        d.nodeone_quic,
+        with_price: with_price_tip,
+        no_price:   tip_strategy,
+    );
+    // 先让 NodeOneQuic 的 send 拿到一次调度，再 build Astralane。
+    tokio::task::yield_now().await;
+    #[cfg(feature = "astralane")]
+    fire_v1_both_inline!(
+        d.astralane,
+        with_price: with_price_tip,
+        no_price:   tip_strategy,
+    );
+    // 优先平台的 send 都 spawn 完后，再铺开后段并行 build。
+    tokio::task::yield_now().await;
+
     #[cfg(feature = "everstake_quic")]
     fire_v1_with_price!(d.everstake_quic, tip: with_price_tip);
     #[cfg(feature = "everstake")]
@@ -1683,16 +1778,6 @@ async fn fallback_mode_v1<O: SlotOracle>(
 
     #[cfg(feature = "astralane_quic")]
     fire_v1_both!(d.astralane_quic,
-        with_price: with_price_tip,
-        no_price:   tip_strategy,
-    );
-    #[cfg(feature = "nodeone_quic")]
-    fire_v1_both!(d.nodeone_quic,
-        with_price: with_price_tip,
-        no_price:   tip_strategy,
-    );
-    #[cfg(feature = "astralane")]
-    fire_v1_both!(d.astralane,
         with_price: with_price_tip,
         no_price:   tip_strategy,
     );
@@ -1958,6 +2043,46 @@ async fn fallback_cost_mode_v1<O: SlotOracle>(
         };
     }
 
+    macro_rules! fire_v1_both_inline {
+        // 默认：带 price 笔用 `with_price_tip`、纯 tip 笔用 `no_price_tip`
+        ($client_opt:expr $(,)?) => {
+            fire_v1_both_inline!($client_opt, with_price_tip, no_price_tip)
+        };
+        ($client_opt:expr, $tip1:expr, $tip2:expr $(,)?) => {
+            if let Some(c) = &$client_opt {
+                let min = c.as_ref().get_min_tip_amount();
+                let t1 = opt_tip($tip1, min);
+                let t2 = opt_tip($tip2, min);
+                fire_v1_client(
+                    c,
+                    ixs.as_slice(),
+                    ctx,
+                    t1,
+                    cfg_with_price,
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
+                    &mut sigs,
+                );
+                fire_v1_client(
+                    c,
+                    ixs.as_slice(),
+                    ctx,
+                    t2,
+                    cfg_no_price,
+                    Some(memo.unwrap_or(&*MEMO_TAG)),
+                    &mut sigs,
+                );
+            }
+        };
+    }
+
+    // 优先平台：NodeOneQuic + Astralane HTTP 先同步 build 并立即 spawn send。
+    #[cfg(feature = "nodeone_quic")]
+    fire_v1_both_inline!(d.nodeone_quic);
+    tokio::task::yield_now().await;
+    #[cfg(feature = "astralane")]
+    fire_v1_both_inline!(d.astralane);
+    tokio::task::yield_now().await;
+
     // ── 平台组合（与 fallback_mode_v1 逐项一致，只是 tip/fee 换成 cost 语义）──
     #[cfg(feature = "everstake_quic")]
     fire_v1_with_price!(d.everstake_quic);
@@ -1966,10 +2091,6 @@ async fn fallback_cost_mode_v1<O: SlotOracle>(
 
     #[cfg(feature = "astralane_quic")]
     fire_v1_both!(d.astralane_quic);
-    #[cfg(feature = "nodeone_quic")]
-    fire_v1_both!(d.nodeone_quic);
-    #[cfg(feature = "astralane")]
-    fire_v1_both!(d.astralane);
 
     #[cfg(feature = "flash_block")]
     fire_v1_both!(d.flash_block);
@@ -2042,6 +2163,21 @@ async fn tip_only_auto_v1<O: SlotOracle>(
         priority_fee: Some(priority_fee),
         ..config
     };
+
+    // 优先平台：NodeOneQuic + Astralane HTTP 先同步 build 并立即 spawn send。
+    // 放在 Helius 独立 build 之前，保证 TipOnly 路由里优先平台也是最先出的。
+    #[cfg(feature = "nodeone_quic")]
+    if let Some(c) = &d.nodeone_quic {
+        let tip = Some(tip_only_tip(tip_strategy, c.as_ref().get_min_tip_amount()));
+        fire_v1_client(c, ixs, ctx, tip, cfg, Some(memo.unwrap_or(&*MEMO_TAG)), &mut sigs);
+    }
+    tokio::task::yield_now().await;
+    #[cfg(feature = "astralane")]
+    if let Some(c) = &d.astralane {
+        let tip = Some(tip_only_tip(tip_strategy, c.as_ref().get_min_tip_amount()));
+        fire_v1_client(c, ixs, ctx, tip, cfg, Some(memo.unwrap_or(&*MEMO_TAG)), &mut sigs);
+    }
+    tokio::task::yield_now().await;
 
     // TipOnly 路由：tip 由 [`tip_only_tip`] 决定 ——
     // `FixedTip`（`Exact`）严格原样，其余策略仍按平台最低兜底。
@@ -2202,10 +2338,6 @@ async fn fire_all_parallel_v1(
     spawn_fire_v1!(d.everstake);
     #[cfg(feature = "astralane_quic")]
     spawn_fire_v1!(d.astralane_quic);
-    #[cfg(feature = "nodeone_quic")]
-    spawn_fire_v1!(d.nodeone_quic);
-    #[cfg(feature = "astralane")]
-    spawn_fire_v1!(d.astralane);
     #[cfg(feature = "flash_block")]
     spawn_fire_v1!(d.flash_block);
     #[cfg(feature = "flash_block_quic")]
@@ -2282,16 +2414,30 @@ pub(crate) async fn dispatch_cheap_v1<O: SlotOracle>(
         };
     }
 
+    macro_rules! fire_v1_cheap_inline {
+        ($client_opt:expr $(,)?) => {
+            if let Some(c) = &$client_opt {
+                let min = c.as_ref().get_min_tip_amount();
+                let tip = opt_tip(tip_strategy, min);
+                fire_v1_client(c, ixs.as_slice(), ctx, tip, config, Some(&*MEMO_TAG), &mut sigs);
+            }
+        };
+    }
+
+    // 优先平台：NodeOneQuic + Astralane HTTP 先同步 build 并立即 spawn send。
+    #[cfg(feature = "nodeone_quic")]
+    fire_v1_cheap_inline!(d.nodeone_quic);
+    tokio::task::yield_now().await;
+    #[cfg(feature = "astralane")]
+    fire_v1_cheap_inline!(d.astralane);
+    tokio::task::yield_now().await;
+
     #[cfg(feature = "everstake_quic")]
     fire_v1_cheap!(d.everstake_quic);
     #[cfg(feature = "everstake")]
     fire_v1_cheap!(d.everstake);
     #[cfg(feature = "astralane_quic")]
     fire_v1_cheap!(d.astralane_quic);
-    #[cfg(feature = "nodeone_quic")]
-    fire_v1_cheap!(d.nodeone_quic);
-    #[cfg(feature = "astralane")]
-    fire_v1_cheap!(d.astralane);
     #[cfg(feature = "flash_block")]
     fire_v1_cheap!(d.flash_block);
     #[cfg(feature = "flash_block_quic")]
