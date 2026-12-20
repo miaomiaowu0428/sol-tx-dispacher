@@ -51,8 +51,11 @@ where
         let send_clock_start = trace.as_ref().map(|t| t.clock().now());
         let timing_hook = trace.as_ref().map(|trace| {
             let trace = trace.clone();
-            std::sync::Arc::new(move |elapsed: std::time::Duration| trace.record_send(sig, elapsed))
-                as sol_tx_send::http_timing::SendTimingHook
+            std::sync::Arc::new(
+                move |elapsed: std::time::Duration, source: sol_tx_send::http_timing::SendTimingSource| {
+                    trace.record_send(sig, elapsed, source.into())
+                },
+            ) as sol_tx_send::http_timing::SendTimingHook
         });
         let send_fut = crate::channel_pool::with_send_scope(region, key_profile, sender.send_tx(&tx));
         let res = match timing_hook {
@@ -271,8 +274,11 @@ pub fn fire_client<C>(
         let send_clock_start = trace.as_ref().map(|t| t.clock().now());
         let timing_hook = trace.as_ref().map(|trace| {
             let trace = trace.clone();
-            std::sync::Arc::new(move |elapsed: std::time::Duration| trace.record_send(sig, elapsed))
-                as sol_tx_send::http_timing::SendTimingHook
+            std::sync::Arc::new(
+                move |elapsed: std::time::Duration, source: sol_tx_send::http_timing::SendTimingSource| {
+                    trace.record_send(sig, elapsed, source.into())
+                },
+            ) as sol_tx_send::http_timing::SendTimingHook
         });
         let send_fut = crate::channel_pool::with_send_scope(region, key_profile, sender.send_tx(&tx));
         let res = match timing_hook {

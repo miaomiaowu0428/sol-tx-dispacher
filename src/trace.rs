@@ -84,17 +84,21 @@ impl ManualClock {
 
     /// 以毫秒设置（测试方便）。
     pub fn set_ms(&self, now_ms: u64) {
-        self.now_ns.store(now_ms.saturating_mul(1_000_000), std::sync::atomic::Ordering::SeqCst);
+        self.now_ns
+            .store(now_ms.saturating_mul(1_000_000), std::sync::atomic::Ordering::SeqCst);
     }
 
     /// 以毫秒推进（测试方便）。
     pub fn advance_ms(&self, delta_ms: u64) {
-        self.now_ns.fetch_add(delta_ms.saturating_mul(1_000_000), std::sync::atomic::Ordering::SeqCst);
+        self.now_ns
+            .fetch_add(delta_ms.saturating_mul(1_000_000), std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn advance(&self, delta: Duration) {
-        self.now_ns
-            .fetch_add(delta.as_nanos().min(u64::MAX as u128) as u64, std::sync::atomic::Ordering::SeqCst);
+        self.now_ns.fetch_add(
+            delta.as_nanos().min(u64::MAX as u128) as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 }
 
@@ -167,14 +171,26 @@ pub struct SigTiming {
 pub enum SendSource {
     /// HTTP 请求 body 最后一帧被 hyper 取走；不等响应。
     HttpBody,
-    /// 非 HTTP 通道，或没有触发 body hook：整个 `send_tx` future 的耗时。
+    /// QUIC 等通道：字节 + FIN 已交给传输层（`SendTimer::mark_sent`）；不等响应。
+    Transport,
+    /// 没有触发通道打点：整个 `send_tx` future 的耗时（含等待响应）。
     Fallback,
+}
+
+impl From<sol_tx_send::http_timing::SendTimingSource> for SendSource {
+    fn from(source: sol_tx_send::http_timing::SendTimingSource) -> Self {
+        match source {
+            sol_tx_send::http_timing::SendTimingSource::HttpBody => Self::HttpBody,
+            sol_tx_send::http_timing::SendTimingSource::Transport => Self::Transport,
+        }
+    }
 }
 
 impl std::fmt::Display for SendSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::HttpBody => "http",
+            Self::Transport => "transport",
             Self::Fallback => "fallback",
         })
     }
@@ -288,20 +304,20 @@ impl SendTrace {
     /// 投递（如 Astralane endpoint fanout、Harmonic 重复投递），这些回调会并发
     /// 到达；**保留最早的一次**才代表这笔真正交出去的最短时间，不能用后到者的
     /// 耗时覆盖。
-    pub fn record_send(&self, sig: Signature, elapsed: Duration) {
+    pub fn record_send(&self, sig: Signature, elapsed: Duration, source: SendSource) {
         let finished = self.0.clock.now();
         let mut map = self.0.per_sig.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(sig).or_default();
         let should_replace = match (entry.send, entry.send_source) {
             (None, _) => true,
-            // 兜底值只能被 HTTP body 打点覆盖。
+            // 兜底值只能被通道打点（HTTP body / 传输层）覆盖。
             (Some(_), Some(SendSource::Fallback)) => true,
             (Some(old), _) => elapsed < old,
         };
         if should_replace {
             entry.send = Some(elapsed);
             entry.send_finished_at = Some(finished);
-            entry.send_source = Some(SendSource::HttpBody);
+            entry.send_source = Some(source);
         }
     }
 
@@ -411,7 +427,6 @@ pub struct TraceSnapshot {
     pub timing: BuyTiming,
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,9 +450,9 @@ mod tests {
     fn record_send_keeps_the_earliest_fanout_callback() {
         let trace = trace_at(1_000);
         let sig = Signature::default();
-        trace.record_send(sig, Duration::from_millis(40));
-        trace.record_send(sig, Duration::from_millis(20));
-        trace.record_send(sig, Duration::from_millis(30));
+        trace.record_send(sig, Duration::from_millis(40), SendSource::HttpBody);
+        trace.record_send(sig, Duration::from_millis(20), SendSource::HttpBody);
+        trace.record_send(sig, Duration::from_millis(30), SendSource::HttpBody);
 
         let timing = trace.timing_for(sig);
         assert_eq!(timing.send, Some(Duration::from_millis(20)));
@@ -451,9 +466,22 @@ mod tests {
         trace.record_send_if_absent(sig, Duration::from_millis(5));
         assert_eq!(trace.timing_for(sig).send_source, Some(SendSource::Fallback));
 
-        trace.record_send(sig, Duration::from_millis(20));
+        trace.record_send(sig, Duration::from_millis(20), SendSource::HttpBody);
         let timing = trace.timing_for(sig);
         assert_eq!(timing.send, Some(Duration::from_millis(20)));
         assert_eq!(timing.send_source, Some(SendSource::HttpBody));
+    }
+
+    #[test]
+    fn transport_callback_replaces_fallback_and_keeps_source() {
+        let trace = trace_at(1_000);
+        let sig = Signature::default();
+        trace.record_send_if_absent(sig, Duration::from_millis(5));
+        assert_eq!(trace.timing_for(sig).send_source, Some(SendSource::Fallback));
+
+        trace.record_send(sig, Duration::from_millis(20), SendSource::Transport);
+        let timing = trace.timing_for(sig);
+        assert_eq!(timing.send, Some(Duration::from_millis(20)));
+        assert_eq!(timing.send_source, Some(SendSource::Transport));
     }
 }
