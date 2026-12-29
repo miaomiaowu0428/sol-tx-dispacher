@@ -50,15 +50,16 @@ pub(crate) async fn dispatch<O: SlotOracle>(
     route: SendRoute,
     tip_strategy: Option<TipStrategy>,
     cu: (Option<u32>, Option<u64>),
+    gbx: bool,
     timeout_secs: u64,
 ) -> anyhow::Result<(Signature, TransactionFormat)> {
     let result = match route {
-        SendRoute::Harmonic => harmonic_mode(d, ixs, ctx, tip_strategy, cu, timeout_secs).await,
-        SendRoute::Jito => jito_mode(d, ixs, ctx, tip_strategy, cu, timeout_secs).await,
+        SendRoute::Harmonic => harmonic_mode(d, ixs, ctx, tip_strategy, cu, gbx, timeout_secs).await,
+        SendRoute::Jito => jito_mode(d, ixs, ctx, tip_strategy, cu, gbx, timeout_secs).await,
         // P2pTurbo = Fallback 全平台广播 + 追加 Syncro 通道
-        SendRoute::P2pTurbo => fallback_mode(d, ixs, ctx, tip_strategy, cu, timeout_secs, true).await,
-        SendRoute::Fallback => fallback_mode(d, ixs, ctx, tip_strategy, cu, timeout_secs, false).await,
-        SendRoute::TipOnly => tip_only_auto(d, ixs, ctx, tip_strategy, cu, timeout_secs).await,
+        SendRoute::P2pTurbo => fallback_mode(d, ixs, ctx, tip_strategy, cu, timeout_secs, true, gbx).await,
+        SendRoute::Fallback => fallback_mode(d, ixs, ctx, tip_strategy, cu, timeout_secs, false, gbx).await,
+        SendRoute::TipOnly => tip_only_auto(d, ixs, ctx, tip_strategy, cu, gbx, timeout_secs).await,
     };
     result.map_err(|e| anyhow::Error::from(e).context("send failed"))
 }
@@ -83,12 +84,13 @@ pub(crate) async fn dispatch_with_cost<O: SlotOracle>(
     ctx: &SendContext,
     route: SendRoute,
     config: CostConfig,
+    gbx: bool,
     timeout_secs: u64,
 ) -> anyhow::Result<(Signature, TransactionFormat)> {
     let result = match route {
-        SendRoute::Fallback => fallback_cost_mode(d, ixs, ctx, config, timeout_secs, false).await,
+        SendRoute::Fallback => fallback_cost_mode(d, ixs, ctx, config, timeout_secs, false, gbx).await,
         // P2pTurbo = Fallback cost 双发 + 追加 Syncro 通道
-        SendRoute::P2pTurbo => fallback_cost_mode(d, ixs, ctx, config, timeout_secs, true).await,
+        SendRoute::P2pTurbo => fallback_cost_mode(d, ixs, ctx, config, timeout_secs, true, gbx).await,
         // Harmonic / Jito / TipOnly：单 tip 语义，cost 全额作为 tip 预算，
         // cu_limit 透传、无 cu_price（Harmonic 主体内部会把 tip 转 cu_price）。
         SendRoute::Harmonic => {
@@ -98,6 +100,7 @@ pub(crate) async fn dispatch_with_cost<O: SlotOracle>(
                 ctx,
                 Some(TipStrategy::Absolute(config.cost_amount)),
                 (Some(config.cu_limit), None),
+                gbx,
                 timeout_secs,
             )
             .await
@@ -109,6 +112,7 @@ pub(crate) async fn dispatch_with_cost<O: SlotOracle>(
                 ctx,
                 Some(TipStrategy::Absolute(config.cost_amount)),
                 (Some(config.cu_limit), None),
+                gbx,
                 timeout_secs,
             )
             .await
@@ -120,6 +124,7 @@ pub(crate) async fn dispatch_with_cost<O: SlotOracle>(
                 ctx,
                 Some(TipStrategy::Absolute(config.cost_amount)),
                 (Some(config.cu_limit), None),
+                gbx,
                 timeout_secs,
             )
             .await
@@ -201,6 +206,7 @@ async fn harmonic_mode<O: SlotOracle>(
     ctx: &SendContext,
     tip_strategy: Option<TipStrategy>,
     cu: (Option<u32>, Option<u64>),
+    gbx: bool,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
@@ -310,6 +316,13 @@ async fn harmonic_mode<O: SlotOracle>(
     #[cfg(feature = "astralane")]
     fire_no_price!(d.astralane, tip: tip_strategy);
 
+    #[cfg(feature = "titan")]
+    if gbx {
+        fire_no_price!(d.titan, tip: tip_strategy);
+    }
+    #[cfg(not(feature = "titan"))]
+    let _ = gbx;
+
     #[cfg(feature = "nodeone")]
     fire_no_price!(d.nodeone, tip: tip_strategy);
 
@@ -355,6 +368,7 @@ async fn jito_mode<O: SlotOracle>(
     ctx: &SendContext,
     tip_strategy: Option<TipStrategy>,
     cu: (Option<u32>, Option<u64>),
+    gbx: bool,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
@@ -397,6 +411,13 @@ async fn jito_mode<O: SlotOracle>(
     #[cfg(feature = "astralane")]
     fire_tip_only!(d.astralane);
 
+    #[cfg(feature = "titan")]
+    if gbx {
+        fire_tip_only!(d.titan);
+    }
+    #[cfg(not(feature = "titan"))]
+    let _ = gbx;
+
     #[cfg(feature = "flash_block")]
     fire_tip_only!(d.flash_block);
     #[cfg(feature = "flash_block_quic")]
@@ -426,6 +447,8 @@ async fn fallback_mode<O: SlotOracle>(
     timeout_secs: u64,
     // 是否追加 P2P.org Syncro 通道（`SendRoute::P2pTurbo` 时为 true）
     add_syncro: bool,
+    // 该 leader 是否接入 GBX：在 Fallback 全平台广播上追加 Titan 通道
+    gbx: bool,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
     let mut sigs = HashSet::new();
@@ -564,6 +587,16 @@ async fn fallback_mode<O: SlotOracle>(
         no_price:   tip_strategy,
     );
 
+    #[cfg(feature = "titan")]
+    if gbx {
+        fire_both!(d.titan,
+            with_price: Some(TipStrategy::Ratio(1.05)),
+            no_price:   tip_strategy,
+        );
+    }
+    #[cfg(not(feature = "titan"))]
+    let _ = gbx;
+
     #[cfg(feature = "flash_block")]
     fire_both!(d.flash_block,
         with_price: Some(TipStrategy::Ratio(1.05)),
@@ -650,6 +683,8 @@ async fn fallback_cost_mode<O: SlotOracle>(
     timeout_secs: u64,
     // 是否追加 P2P.org Syncro 通道（`SendRoute::P2pTurbo` 时为 true）
     add_syncro: bool,
+    // 该 leader 是否接入 GBX：在 Fallback 全平台广播上追加 Titan 通道
+    gbx: bool,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let CostConfig {
         cost_amount,
@@ -770,6 +805,13 @@ async fn fallback_cost_mode<O: SlotOracle>(
     fire_both!(d.nodeone_quic);
     #[cfg(feature = "astralane")]
     fire_both!(d.astralane);
+
+    #[cfg(feature = "titan")]
+    if gbx {
+        fire_both!(d.titan);
+    }
+    #[cfg(not(feature = "titan"))]
+    let _ = gbx;
 
     #[cfg(feature = "flash_block")]
     fire_both!(d.flash_block);
@@ -894,6 +936,7 @@ async fn tip_only_auto<O: SlotOracle>(
     ctx: &SendContext,
     tip_strategy: Option<TipStrategy>,
     cu: (Option<u32>, Option<u64>),
+    gbx: bool,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
@@ -941,6 +984,7 @@ async fn tip_only_auto<O: SlotOracle>(
         Some(MEMO_TAG.to_string()),
         false, // harmonic_scene = false（TipOnly 路由）
         false,
+        gbx,
         &mut sigs,
     )
     .await;
@@ -957,15 +1001,16 @@ pub(crate) async fn dispatch_tip_only<O: SlotOracle>(
     route: SendRoute,
     min_tip_floor: u64,
     cu_limit: u32,
+    gbx: bool,
     timeout_secs: u64,
 ) -> anyhow::Result<(Signature, TransactionFormat)> {
     let result = match route {
-        SendRoute::Harmonic => tip_only_harmonic(d, ixs, ctx, min_tip_floor, cu_limit, timeout_secs).await,
-        SendRoute::Jito => tip_only_jito(d, ixs, ctx, min_tip_floor, cu_limit, timeout_secs).await,
+        SendRoute::Harmonic => tip_only_harmonic(d, ixs, ctx, min_tip_floor, cu_limit, gbx, timeout_secs).await,
+        SendRoute::Jito => tip_only_jito(d, ixs, ctx, min_tip_floor, cu_limit, gbx, timeout_secs).await,
         // P2pTurbo = 全平台 tip-only + 追加 Syncro 通道
-        SendRoute::P2pTurbo => tip_only_fallback(d, ixs, ctx, min_tip_floor, cu_limit, timeout_secs, true).await,
-        SendRoute::Fallback => tip_only_fallback(d, ixs, ctx, min_tip_floor, cu_limit, timeout_secs, false).await,
-        SendRoute::TipOnly => tip_only_fallback(d, ixs, ctx, min_tip_floor, cu_limit, timeout_secs, false).await,
+        SendRoute::P2pTurbo => tip_only_fallback(d, ixs, ctx, min_tip_floor, cu_limit, timeout_secs, true, gbx).await,
+        SendRoute::Fallback => tip_only_fallback(d, ixs, ctx, min_tip_floor, cu_limit, timeout_secs, false, gbx).await,
+        SendRoute::TipOnly => tip_only_fallback(d, ixs, ctx, min_tip_floor, cu_limit, timeout_secs, false, gbx).await,
     };
     result.map_err(|e| anyhow::Error::from(e).context("send_tip_only failed"))
 }
@@ -985,6 +1030,8 @@ async fn fire_all_parallel(
     harmonic_scene: bool,
     // 是否追加 P2P.org Syncro 通道（`SendRoute::P2pTurbo` 时为 true）
     add_syncro: bool,
+    // 是否追加 Titan (GBX) 通道（GBX leader 且走 Fallback/TipOnly 时为 true）
+    add_titan: bool,
     sigs: &mut HashSet<Signature>,
 ) {
     use sol_tx_send::platform_clients::{BuildTx, BuildV0Tx, SendTx};
@@ -1127,6 +1174,12 @@ async fn fire_all_parallel(
     }
     #[cfg(not(feature = "syncro"))]
     let _ = add_syncro;
+    #[cfg(feature = "titan")]
+    if add_titan {
+        spawn_fire!(d.titan);
+    }
+    #[cfg(not(feature = "titan"))]
+    let _ = add_titan;
     #[cfg(not(feature = "temporal"))]
     let _ = harmonic_scene;
 
@@ -1146,6 +1199,7 @@ async fn tip_only_harmonic<O: SlotOracle>(
     ctx: &SendContext,
     min_tip_floor: u64,
     cu_limit: u32,
+    gbx: bool,
     timeout_secs: u64,
 ) -> anyhow::Result<(Signature, TransactionFormat)> {
     let rx = tx_result_channel::subscribe();
@@ -1192,6 +1246,7 @@ async fn tip_only_harmonic<O: SlotOracle>(
         Some(MEMO_TAG.to_string()),
         true, // harmonic_scene = true（Harmonic 路由，Temporal 吃指定 tip）
         false,
+        gbx,
         &mut sigs,
     )
     .await;
@@ -1205,6 +1260,7 @@ async fn tip_only_jito<O: SlotOracle>(
     ctx: &SendContext,
     min_tip_floor: u64,
     cu_limit: u32,
+    gbx: bool,
     timeout_secs: u64,
 ) -> anyhow::Result<(Signature, TransactionFormat)> {
     let rx = tx_result_channel::subscribe();
@@ -1245,6 +1301,13 @@ async fn tip_only_jito<O: SlotOracle>(
     fire_tip!(d.nodeone_quic);
     #[cfg(feature = "astralane")]
     fire_tip!(d.astralane);
+
+    #[cfg(feature = "titan")]
+    if gbx {
+        fire_tip!(d.titan);
+    }
+    #[cfg(not(feature = "titan"))]
+    let _ = gbx;
     #[cfg(feature = "flash_block")]
     fire_tip!(d.flash_block);
     #[cfg(feature = "flash_block_quic")]
@@ -1270,6 +1333,8 @@ async fn tip_only_fallback<O: SlotOracle>(
     timeout_secs: u64,
     // 是否追加 P2P.org Syncro 通道（`SendRoute::P2pTurbo` 时为 true）
     add_syncro: bool,
+    // 是否追加 Titan (GBX) 通道
+    gbx: bool,
 ) -> anyhow::Result<(Signature, TransactionFormat)> {
     let rx = tx_result_channel::subscribe();
     let mut sigs = HashSet::new();
@@ -1284,6 +1349,7 @@ async fn tip_only_fallback<O: SlotOracle>(
         Some(MEMO_TAG.to_string()),
         false, // harmonic_scene = false（Fallback / P2pTurbo 路由）
         add_syncro,
+        gbx,
         &mut sigs,
     )
     .await;
@@ -1322,15 +1388,20 @@ pub(crate) async fn dispatch_v1<O: SlotOracle>(
     // 其余 mode 一律忽略（见 `SpendMode::FixedTip` 的文档）。
     tip_leg_gas: Option<u64>,
     memo: Option<&'static str>,
+    gbx: bool,
     timeout_secs: u64,
 ) -> anyhow::Result<(Signature, TransactionFormat)> {
     let result = match route {
-        SendRoute::Harmonic => harmonic_mode_v1(d, ixs, ctx, tip_strategy, config, memo, timeout_secs).await,
-        SendRoute::Jito => jito_mode_v1(d, ixs, ctx, tip_strategy, config, memo, timeout_secs).await,
-        SendRoute::Fallback => fallback_mode_v1(d, ixs, ctx, tip_strategy, config, tip_leg_gas, memo, timeout_secs, false).await,
+        SendRoute::Harmonic => harmonic_mode_v1(d, ixs, ctx, tip_strategy, config, memo, gbx, timeout_secs).await,
+        SendRoute::Jito => jito_mode_v1(d, ixs, ctx, tip_strategy, config, memo, gbx, timeout_secs).await,
+        SendRoute::Fallback => {
+            fallback_mode_v1(d, ixs, ctx, tip_strategy, config, tip_leg_gas, memo, timeout_secs, false, gbx).await
+        }
         // P2pTurbo = Fallback 全平台广播 + 追加 Syncro 通道
-        SendRoute::P2pTurbo => fallback_mode_v1(d, ixs, ctx, tip_strategy, config, tip_leg_gas, memo, timeout_secs, true).await,
-        SendRoute::TipOnly => tip_only_auto_v1(d, ixs, ctx, tip_strategy, config, memo, timeout_secs).await,
+        SendRoute::P2pTurbo => {
+            fallback_mode_v1(d, ixs, ctx, tip_strategy, config, tip_leg_gas, memo, timeout_secs, true, gbx).await
+        }
+        SendRoute::TipOnly => tip_only_auto_v1(d, ixs, ctx, tip_strategy, config, memo, gbx, timeout_secs).await,
     };
     result.map_err(|e| anyhow::Error::from(e).context("send_v1 failed"))
 }
@@ -1360,16 +1431,17 @@ pub(crate) async fn dispatch_with_cost_v1<O: SlotOracle>(
     route: SendRoute,
     config: CostTxConfig,
     memo: Option<&'static str>,
+    gbx: bool,
     timeout_secs: u64,
 ) -> anyhow::Result<(Signature, TransactionFormat)> {
     let result = match route {
-        SendRoute::Harmonic => harmonic_cost_mode_v1(d, ixs, ctx, config, memo, timeout_secs).await,
-        SendRoute::Jito => jito_cost_mode_v1(d, ixs, ctx, config, memo, timeout_secs).await,
-        SendRoute::TipOnly => tip_only_cost_mode_v1(d, ixs, ctx, config, memo, timeout_secs).await,
+        SendRoute::Harmonic => harmonic_cost_mode_v1(d, ixs, ctx, config, memo, gbx, timeout_secs).await,
+        SendRoute::Jito => jito_cost_mode_v1(d, ixs, ctx, config, memo, gbx, timeout_secs).await,
+        SendRoute::TipOnly => tip_only_cost_mode_v1(d, ixs, ctx, config, memo, gbx, timeout_secs).await,
         // Fallback 是**兜底**：路由没命中具体出块源时走这条，需要双发（with_price + 纯 tip）。
-        SendRoute::Fallback => fallback_cost_mode_v1(d, ixs, ctx, config, memo, timeout_secs, false).await,
+        SendRoute::Fallback => fallback_cost_mode_v1(d, ixs, ctx, config, memo, timeout_secs, false, gbx).await,
         // P2pTurbo = Fallback cost 双发 + 追加 Syncro 通道
-        SendRoute::P2pTurbo => fallback_cost_mode_v1(d, ixs, ctx, config, memo, timeout_secs, true).await,
+        SendRoute::P2pTurbo => fallback_cost_mode_v1(d, ixs, ctx, config, memo, timeout_secs, true, gbx).await,
     };
     result.map_err(|e| anyhow::Error::from(e).context("send_with_cost_v1 failed"))
 }
@@ -1387,6 +1459,7 @@ async fn harmonic_mode_v1<O: SlotOracle>(
     tip_strategy: Option<TipStrategy>,
     config: V1TxConfig,
     memo: Option<&'static str>,
+    gbx: bool,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
@@ -1446,14 +1519,27 @@ async fn harmonic_mode_v1<O: SlotOracle>(
         };
     }
 
-    // 优先平台：NodeOneQuic + Astralane HTTP 先同步 build 并立即 spawn send。
-    #[cfg(feature = "nodeone_quic")]
-    fire_v1_no_price_inline!(d.nodeone_quic, tip: tip_strategy);
-    // 先让 NodeOneQuic 的 send 拿到一次调度，再 build Astralane。
-    tokio::task::yield_now().await;
-    #[cfg(feature = "astralane")]
-    fire_v1_no_price_inline!(d.astralane, tip: tip_strategy);
-    tokio::task::yield_now().await;
+    if gbx {
+        // GBX leader：Astralane -> Titan -> NodeOneQuic 串行优先，其余继续并行。
+        #[cfg(feature = "astralane")]
+        fire_v1_no_price_inline!(d.astralane, tip: tip_strategy);
+        tokio::task::yield_now().await;
+        #[cfg(feature = "titan")]
+        fire_v1_no_price_inline!(d.titan, tip: tip_strategy);
+        tokio::task::yield_now().await;
+        #[cfg(feature = "nodeone_quic")]
+        fire_v1_no_price_inline!(d.nodeone_quic, tip: tip_strategy);
+        tokio::task::yield_now().await;
+    } else {
+        // 优先平台：NodeOneQuic + Astralane HTTP 先同步 build 并立即 spawn send。
+        #[cfg(feature = "nodeone_quic")]
+        fire_v1_no_price_inline!(d.nodeone_quic, tip: tip_strategy);
+        // 先让 NodeOneQuic 的 send 拿到一次调度，再 build Astralane。
+        tokio::task::yield_now().await;
+        #[cfg(feature = "astralane")]
+        fire_v1_no_price_inline!(d.astralane, tip: tip_strategy);
+        tokio::task::yield_now().await;
+    }
 
     // Harmonic：tip_strategy → priority_fee（**总额，不除 cu_limit**）
     //
@@ -1534,6 +1620,7 @@ async fn jito_mode_v1<O: SlotOracle>(
     tip_strategy: Option<TipStrategy>,
     config: V1TxConfig,
     memo: Option<&'static str>,
+    gbx: bool,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
@@ -1589,13 +1676,26 @@ async fn jito_mode_v1<O: SlotOracle>(
         };
     }
 
-    // 优先平台：NodeOneQuic + Astralane HTTP 先同步 build 并立即 spawn send。
-    #[cfg(feature = "nodeone_quic")]
-    fire_v1_tip_only_inline!(d.nodeone_quic);
-    tokio::task::yield_now().await;
-    #[cfg(feature = "astralane")]
-    fire_v1_tip_only_inline!(d.astralane);
-    tokio::task::yield_now().await;
+    if gbx {
+        // GBX leader：Astralane -> Titan -> NodeOneQuic 串行优先，其余继续并行。
+        #[cfg(feature = "astralane")]
+        fire_v1_tip_only_inline!(d.astralane);
+        tokio::task::yield_now().await;
+        #[cfg(feature = "titan")]
+        fire_v1_tip_only_inline!(d.titan);
+        tokio::task::yield_now().await;
+        #[cfg(feature = "nodeone_quic")]
+        fire_v1_tip_only_inline!(d.nodeone_quic);
+        tokio::task::yield_now().await;
+    } else {
+        // 优先平台：NodeOneQuic + Astralane HTTP 先同步 build 并立即 spawn send。
+        #[cfg(feature = "nodeone_quic")]
+        fire_v1_tip_only_inline!(d.nodeone_quic);
+        tokio::task::yield_now().await;
+        #[cfg(feature = "astralane")]
+        fire_v1_tip_only_inline!(d.astralane);
+        tokio::task::yield_now().await;
+    }
 
     #[cfg(feature = "astralane_quic")]
     fire_v1_tip_only!(d.astralane_quic);
@@ -1630,6 +1730,8 @@ async fn fallback_mode_v1<O: SlotOracle>(
     timeout_secs: u64,
     // 是否追加 P2P.org Syncro 通道（`SendRoute::P2pTurbo` 时为 true）
     add_syncro: bool,
+    // 该 leader 是否接入 GBX：串行优先组改为 Astralane -> Titan -> NodeOneQuic
+    gbx: bool,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
     let mut sigs = HashSet::new();
@@ -1752,24 +1854,50 @@ async fn fallback_mode_v1<O: SlotOracle>(
         };
     }
 
-    // 优先平台：NodeOneQuic + Astralane HTTP 先同步 build，各自 build 完立刻
-    // spawn send；不等发送完成，确保高成功率通道拿到最低首响。
-    #[cfg(feature = "nodeone_quic")]
-    fire_v1_both_inline!(
-        d.nodeone_quic,
-        with_price: with_price_tip,
-        no_price:   tip_strategy,
-    );
-    // 先让 NodeOneQuic 的 send 拿到一次调度，再 build Astralane。
-    tokio::task::yield_now().await;
-    #[cfg(feature = "astralane")]
-    fire_v1_both_inline!(
-        d.astralane,
-        with_price: with_price_tip,
-        no_price:   tip_strategy,
-    );
-    // 优先平台的 send 都 spawn 完后，再铺开后段并行 build。
-    tokio::task::yield_now().await;
+    if gbx {
+        // GBX leader：优先组按 Astralane -> Titan -> NodeOneQuic 串行 build+spawn，
+        // 保证 Titan 在普通串行优先链里拿到一次调度，其余平台仍在下面并行。
+        #[cfg(feature = "astralane")]
+        fire_v1_both_inline!(
+            d.astralane,
+            with_price: with_price_tip,
+            no_price:   tip_strategy,
+        );
+        tokio::task::yield_now().await;
+        #[cfg(feature = "titan")]
+        fire_v1_both_inline!(
+            d.titan,
+            with_price: with_price_tip,
+            no_price:   tip_strategy,
+        );
+        tokio::task::yield_now().await;
+        #[cfg(feature = "nodeone_quic")]
+        fire_v1_both_inline!(
+            d.nodeone_quic,
+            with_price: with_price_tip,
+            no_price:   tip_strategy,
+        );
+        tokio::task::yield_now().await;
+    } else {
+        // 普通情况：NodeOneQuic + Astralane HTTP 先同步 build，各自 build 完立刻
+        // spawn send；不等发送完成，确保高成功率通道拿到最低首响。
+        #[cfg(feature = "nodeone_quic")]
+        fire_v1_both_inline!(
+            d.nodeone_quic,
+            with_price: with_price_tip,
+            no_price:   tip_strategy,
+        );
+        // 先让 NodeOneQuic 的 send 拿到一次调度，再 build Astralane。
+        tokio::task::yield_now().await;
+        #[cfg(feature = "astralane")]
+        fire_v1_both_inline!(
+            d.astralane,
+            with_price: with_price_tip,
+            no_price:   tip_strategy,
+        );
+        // 优先平台的 send 都 spawn 完后，再铺开后段并行 build。
+        tokio::task::yield_now().await;
+    }
 
     #[cfg(feature = "everstake_quic")]
     fire_v1_with_price!(d.everstake_quic, tip: with_price_tip);
@@ -1871,6 +1999,7 @@ async fn harmonic_cost_mode_v1<O: SlotOracle>(
     ctx: &SendContext,
     config: CostTxConfig,
     memo: Option<&'static str>,
+    gbx: bool,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     // cost 落地到 tip 通道（FireBlock 等平台靠 SOL tip）；Harmonic 内部会把它转 priority_fee
@@ -1881,6 +2010,7 @@ async fn harmonic_cost_mode_v1<O: SlotOracle>(
         Some(TipStrategy::Absolute(config.cost)),
         config.as_tip_channel_config(),
         memo,
+        gbx,
         timeout_secs,
     )
     .await
@@ -1897,6 +2027,7 @@ async fn jito_cost_mode_v1<O: SlotOracle>(
     ctx: &SendContext,
     config: CostTxConfig,
     memo: Option<&'static str>,
+    gbx: bool,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     jito_mode_v1(
@@ -1906,6 +2037,7 @@ async fn jito_cost_mode_v1<O: SlotOracle>(
         Some(TipStrategy::Absolute(config.cost)),
         config.as_tip_channel_config(),
         memo,
+        gbx,
         timeout_secs,
     )
     .await
@@ -1923,6 +2055,7 @@ async fn tip_only_cost_mode_v1<O: SlotOracle>(
     ctx: &SendContext,
     config: CostTxConfig,
     memo: Option<&'static str>,
+    gbx: bool,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     tip_only_auto_v1(
@@ -1932,6 +2065,7 @@ async fn tip_only_cost_mode_v1<O: SlotOracle>(
         Some(TipStrategy::Absolute(config.cost)),
         config.as_tip_channel_config(),
         memo,
+        gbx,
         timeout_secs,
     )
     .await
@@ -1959,6 +2093,8 @@ async fn fallback_cost_mode_v1<O: SlotOracle>(
     timeout_secs: u64,
     // 是否追加 P2P.org Syncro 通道（`SendRoute::P2pTurbo` 时为 true）
     add_syncro: bool,
+    // 该 leader 是否接入 GBX：串行优先组改为 Astralane -> Titan -> NodeOneQuic
+    gbx: bool,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
     let mut sigs = HashSet::new();
@@ -2075,13 +2211,26 @@ async fn fallback_cost_mode_v1<O: SlotOracle>(
         };
     }
 
-    // 优先平台：NodeOneQuic + Astralane HTTP 先同步 build 并立即 spawn send。
-    #[cfg(feature = "nodeone_quic")]
-    fire_v1_both_inline!(d.nodeone_quic);
-    tokio::task::yield_now().await;
-    #[cfg(feature = "astralane")]
-    fire_v1_both_inline!(d.astralane);
-    tokio::task::yield_now().await;
+    if gbx {
+        // GBX leader：Astralane -> Titan -> NodeOneQuic 串行优先，其余平台继续并行。
+        #[cfg(feature = "astralane")]
+        fire_v1_both_inline!(d.astralane);
+        tokio::task::yield_now().await;
+        #[cfg(feature = "titan")]
+        fire_v1_both_inline!(d.titan);
+        tokio::task::yield_now().await;
+        #[cfg(feature = "nodeone_quic")]
+        fire_v1_both_inline!(d.nodeone_quic);
+        tokio::task::yield_now().await;
+    } else {
+        // 普通情况：NodeOneQuic + Astralane HTTP 先同步 build 并立即 spawn send。
+        #[cfg(feature = "nodeone_quic")]
+        fire_v1_both_inline!(d.nodeone_quic);
+        tokio::task::yield_now().await;
+        #[cfg(feature = "astralane")]
+        fire_v1_both_inline!(d.astralane);
+        tokio::task::yield_now().await;
+    }
 
     // ── 平台组合（与 fallback_mode_v1 逐项一致，只是 tip/fee 换成 cost 语义）──
     #[cfg(feature = "everstake_quic")]
@@ -2148,6 +2297,7 @@ async fn tip_only_auto_v1<O: SlotOracle>(
     tip_strategy: Option<TipStrategy>,
     config: V1TxConfig,
     memo: Option<&'static str>,
+    gbx: bool,
     timeout_secs: u64,
 ) -> Result<(Signature, TransactionFormat), TxConfirmError> {
     let rx = tx_result_channel::subscribe();
@@ -2164,20 +2314,42 @@ async fn tip_only_auto_v1<O: SlotOracle>(
         ..config
     };
 
-    // 优先平台：NodeOneQuic + Astralane HTTP 先同步 build 并立即 spawn send。
-    // 放在 Helius 独立 build 之前，保证 TipOnly 路由里优先平台也是最先出的。
-    #[cfg(feature = "nodeone_quic")]
-    if let Some(c) = &d.nodeone_quic {
-        let tip = Some(tip_only_tip(tip_strategy, c.as_ref().get_min_tip_amount()));
-        fire_v1_client(c, ixs, ctx, tip, cfg, Some(memo.unwrap_or(&*MEMO_TAG)), &mut sigs);
+    // 优先平台：放在 Helius 独立 build 之前，保证 TipOnly 路由里优先平台也是最先出的。
+    if gbx {
+        // GBX leader：Astralane -> Titan -> NodeOneQuic 串行优先，其余继续并行。
+        #[cfg(feature = "astralane")]
+        if let Some(c) = &d.astralane {
+            let tip = Some(tip_only_tip(tip_strategy, c.as_ref().get_min_tip_amount()));
+            fire_v1_client(c, ixs, ctx, tip, cfg, Some(memo.unwrap_or(&*MEMO_TAG)), &mut sigs);
+        }
+        tokio::task::yield_now().await;
+        #[cfg(feature = "titan")]
+        if let Some(c) = &d.titan {
+            let tip = Some(tip_only_tip(tip_strategy, c.as_ref().get_min_tip_amount()));
+            fire_v1_client(c, ixs, ctx, tip, cfg, Some(memo.unwrap_or(&*MEMO_TAG)), &mut sigs);
+        }
+        tokio::task::yield_now().await;
+        #[cfg(feature = "nodeone_quic")]
+        if let Some(c) = &d.nodeone_quic {
+            let tip = Some(tip_only_tip(tip_strategy, c.as_ref().get_min_tip_amount()));
+            fire_v1_client(c, ixs, ctx, tip, cfg, Some(memo.unwrap_or(&*MEMO_TAG)), &mut sigs);
+        }
+        tokio::task::yield_now().await;
+    } else {
+        // 普通情况：NodeOneQuic + Astralane HTTP 先同步 build 并立即 spawn send。
+        #[cfg(feature = "nodeone_quic")]
+        if let Some(c) = &d.nodeone_quic {
+            let tip = Some(tip_only_tip(tip_strategy, c.as_ref().get_min_tip_amount()));
+            fire_v1_client(c, ixs, ctx, tip, cfg, Some(memo.unwrap_or(&*MEMO_TAG)), &mut sigs);
+        }
+        tokio::task::yield_now().await;
+        #[cfg(feature = "astralane")]
+        if let Some(c) = &d.astralane {
+            let tip = Some(tip_only_tip(tip_strategy, c.as_ref().get_min_tip_amount()));
+            fire_v1_client(c, ixs, ctx, tip, cfg, Some(memo.unwrap_or(&*MEMO_TAG)), &mut sigs);
+        }
+        tokio::task::yield_now().await;
     }
-    tokio::task::yield_now().await;
-    #[cfg(feature = "astralane")]
-    if let Some(c) = &d.astralane {
-        let tip = Some(tip_only_tip(tip_strategy, c.as_ref().get_min_tip_amount()));
-        fire_v1_client(c, ixs, ctx, tip, cfg, Some(memo.unwrap_or(&*MEMO_TAG)), &mut sigs);
-    }
-    tokio::task::yield_now().await;
 
     // TipOnly 路由：tip 由 [`tip_only_tip`] 决定 ——
     // `FixedTip`（`Exact`）严格原样，其余策略仍按平台最低兜底。

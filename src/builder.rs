@@ -45,6 +45,8 @@ use sol_tx_send::platform_clients::stellium::Stellium;
 use sol_tx_send::platform_clients::syncro::Syncro;
 #[cfg(feature = "temporal")]
 use sol_tx_send::platform_clients::temporal::Temporal;
+#[cfg(feature = "titan")]
+use sol_tx_send::platform_clients::titan::Titan;
 #[cfg(feature = "zeroslot")]
 use sol_tx_send::platform_clients::zeroslot::ZeroSlot;
 
@@ -86,6 +88,8 @@ pub struct TxDispacherBuilder<O: SlotOracle> {
     stellium: Option<Arc<ChannelPool<Stellium>>>,
     #[cfg(feature = "syncro")]
     syncro: Option<Arc<ChannelPool<Syncro>>>,
+    #[cfg(feature = "titan")]
+    titan: Option<Arc<ChannelPool<Titan>>>,
     #[cfg(feature = "jito")]
     jito: Option<Arc<ChannelPool<Jito>>>,
     #[cfg(feature = "landx")]
@@ -135,6 +139,8 @@ impl<O: SlotOracle> TxDispacherBuilder<O> {
             stellium: None,
             #[cfg(feature = "syncro")]
             syncro: None,
+            #[cfg(feature = "titan")]
+            titan: None,
             #[cfg(feature = "jito")]
             jito: None,
             #[cfg(feature = "landx")]
@@ -265,6 +271,13 @@ impl<O: SlotOracle> TxDispacherBuilder<O> {
         self
     }
 
+    /// 注入 **Titan (GBX)** gRPC 客户端。只在 GBX leader 的 Fallback 路由里作为额外通道使用。
+    #[cfg(feature = "titan")]
+    pub fn titan(mut self, c: Titan) -> Self {
+        self.titan = Some(Arc::new(ChannelPool::single(*REGION, c)));
+        self
+    }
+
     #[cfg(feature = "jito")]
     pub fn jito(mut self, c: Jito) -> Self {
         self.jito = Some(Arc::new(ChannelPool::single(*REGION, c)));
@@ -370,6 +383,12 @@ impl<O: SlotOracle> TxDispacherBuilder<O> {
         self
     }
 
+    #[cfg(feature = "titan")]
+    pub fn titan_pool(mut self, p: impl Into<ChannelPool<Titan>>) -> Self {
+        self.titan = Some(Arc::new(p.into()));
+        self
+    }
+
     #[cfg(feature = "jito")]
     pub fn jito_pool(mut self, p: impl Into<ChannelPool<Jito>>) -> Self {
         self.jito = Some(Arc::new(p.into()));
@@ -423,6 +442,7 @@ impl<O: SlotOracle> TxDispacherBuilder<O> {
         TxDispacher {
             oracle: self.oracle,
             region_profile: self.region_profile,
+            gbx: std::sync::Arc::new(std::sync::RwLock::new(crate::GbxSnapshot::default())),
             #[cfg(feature = "astralane")]
             astralane: self.astralane,
             #[cfg(feature = "astralane_quic")]
@@ -455,6 +475,8 @@ impl<O: SlotOracle> TxDispacherBuilder<O> {
             stellium: self.stellium,
             #[cfg(feature = "syncro")]
             syncro: self.syncro,
+            #[cfg(feature = "titan")]
+            titan: self.titan,
             #[cfg(feature = "jito")]
             jito: self.jito,
             #[cfg(feature = "landx")]

@@ -307,6 +307,14 @@ impl<O: SlotOracle> TxDispacher<O> {
             b = b.syncro_pool(ch);
         }
 
+        // Titan (GBX) 不需要 key / token：始终注册，由 GBX leader 快照决定是否发送。
+        #[cfg(feature = "titan")]
+        {
+            b = b.titan_pool(RegionPool::build(&profile, |r| {
+                sol_tx_send::platform_clients::titan::Titan::init_with(r)
+            }));
+        }
+
         // Everstake 不需要 key（走 JSON-RPC），永远注册
         #[cfg(feature = "everstake")]
         {
@@ -447,6 +455,21 @@ impl<O: SlotOracle> TxDispacher<O> {
         }
 
         let d = b.build();
+
+        // GBX leader 快照：启动时同步拉一次（带超时，失败不阻塞启动），
+        // 之后每 60s 后台刷新。Titan 只在快照命中时参与串行优先发送。
+        #[cfg(feature = "titan")]
+        if d.titan.is_some() {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), d.refresh_gbx_leaders()).await {
+                Ok(Ok((validators, slots))) => {
+                    log::info!("[TxDispacher] GBX leader 初始加载: validators={validators} slots={slots}")
+                }
+                Ok(Err(e)) => log::warn!("[TxDispacher] GBX leader 初始加载失败: {e}"),
+                Err(_) => log::warn!("[TxDispacher] GBX leader 初始加载超时"),
+            }
+            let _ = d.spawn_gbx_refresh();
+        }
+
         // 启动时把“实际构造了哪些平台 / 哪些地区 / 哪些 key profile”打出来，
         // 方便核对 feature、key 与 TX_KEY_PROFILES。
         d.log_channels();

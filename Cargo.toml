@@ -24,6 +24,7 @@ default = [
     "landx_udp",
     "harmonic",
     "syncro",
+    "titan",
 ]
 full = [
     "astralane",
@@ -45,6 +46,7 @@ full = [
     "landx_udp",
     "harmonic",
     "syncro",
+    "titan",
 ]
 astralane       = []
 astralane_quic  = []
@@ -74,6 +76,8 @@ landx_udp       = []
 harmonic        = []
 # P2P.org Syncro Sender：P2P.org Turbo 节点出块时追加的 SWQoS 通道（带 API key）
 syncro          = []
+# Titan (GBX) Solana bundle API（gRPC，无需 key）
+titan           = []
 
 [dependencies]
 # foldhash::fast 作为默认 hasher（hashbrown::DefaultHashBuilder）

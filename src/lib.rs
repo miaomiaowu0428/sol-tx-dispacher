@@ -50,7 +50,7 @@ use nonce_cache::TxConfirmError;
 use sol_slot_leader::{LeaderInfo, SlotOracle};
 use sol_tx_send::platform_clients::Region;
 use sol_tx_send::platform_clients::{BundleSender, KeepAliveTarget, V1TxConfig, run_keep_alive};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// 走 tip-only 模式的 leader vote account（只靠 tip 竞价，不参与 cu_price 竞争）
 const TIP_ONLY_LEADERS: &[solana_sdk::pubkey::Pubkey] = &[
@@ -560,6 +560,8 @@ use sol_tx_send::platform_clients::stellium::Stellium;
 use sol_tx_send::platform_clients::syncro::Syncro;
 #[cfg(feature = "temporal")]
 use sol_tx_send::platform_clients::temporal::Temporal;
+#[cfg(feature = "titan")]
+use sol_tx_send::platform_clients::titan::Titan;
 #[cfg(feature = "zeroslot")]
 use sol_tx_send::platform_clients::zeroslot::ZeroSlot;
 
@@ -585,6 +587,44 @@ pub enum SendRoute {
     P2pTurbo,
     /// 其他所有节点（含 DB 无记录 / NoopOracle）：退化到 send_fast
     Fallback,
+}
+
+/// 当前接入 GBX 的 leader 快照，来自 Titan `GetConnectedLeaders`。
+///
+/// 注意：GBX 是 Titan 的区块市场，任何验证者都可能接入；`slot_leader.name`
+/// 里既没有固定的 `GBX` 也没有 `Titan`（实测只有一个无关的 `Titan Analytics`）。
+/// 因此必须按 Titan 接口给出的 (validator, slots) 动态判断，不能按名字匹配。
+#[derive(Debug, Default, Clone)]
+struct GbxSnapshot {
+    validators: hashbrown::HashSet<solana_sdk::pubkey::Pubkey>,
+    slots: hashbrown::HashSet<u64>,
+}
+
+impl GbxSnapshot {
+    fn from_leaders(leaders: Vec<(solana_sdk::pubkey::Pubkey, Vec<u64>)>) -> Self {
+        let mut snap = Self::default();
+        for (pk, slots) in leaders {
+            snap.validators.insert(pk);
+            snap.slots.extend(slots);
+        }
+        snap
+    }
+
+    fn contains(&self, slot: u64, leader: Option<&LeaderInfo>) -> bool {
+        if self.slots.contains(&slot) {
+            return true;
+        }
+        leader
+            .and_then(|l| l.leader.as_ref())
+            .is_some_and(|pk| self.validators.contains(pk))
+    }
+}
+
+#[cfg(feature = "titan")]
+async fn fetch_gbx_snapshot(titan: &crate::region_pool::RegionPool<Titan>) -> Result<GbxSnapshot, String> {
+    let client = titan.get(titan.own_region());
+    let leaders = client.get_connected_leaders().await?;
+    Ok(GbxSnapshot::from_leaders(leaders))
 }
 
 /// 一次发送所需的全部 leader 决策 —— **只读一次 oracle 缓存**。
@@ -620,6 +660,9 @@ pub struct SendPlan {
     pub leader_region: Region,
     /// 实际使用的入口地区（leader 地区在 fanout 内 → 该地区；否则 own）。
     pub ingress: Region,
+    /// 该 slot 的 leader 是否连接了 GBX（Titan 的区块市场）。
+    /// 用于在普通 Fallback 路由里额外插入 Titan 通道。
+    pub gbx: bool,
 }
 
 /// 一个已构造的发送通道（启动日志 / 运维自检用）。
@@ -705,6 +748,10 @@ pub struct TxDispacher<O: SlotOracle> {
     pub(crate) stellium: Option<Arc<ChannelPool<Stellium>>>,
     #[cfg(feature = "syncro")]
     pub(crate) syncro: Option<Arc<ChannelPool<Syncro>>>,
+    #[cfg(feature = "titan")]
+    pub(crate) titan: Option<Arc<ChannelPool<Titan>>>,
+    /// 当前 GBX leader 快照（由 `refresh_gbx_leaders` / 后台任务刷新）。
+    pub(crate) gbx: Arc<RwLock<GbxSnapshot>>,
     #[cfg(feature = "jito")]
     pub(crate) jito: Option<Arc<ChannelPool<Jito>>>,
     #[cfg(feature = "landx")]
@@ -746,10 +793,11 @@ fn sync_scoped_by_ctx<R>(ctx: &SendContext, f: impl FnOnce() -> R) -> R {
 /// DB 里的 `client_type / name / leader / client_type_id / region`。
 fn log_send_plan(prefix: &str, plan: &SendPlan) {
     log::info!(
-        "[TxDispacher] {prefix} slot={} route={:?} fifo={} leader_region={} ingress={} leader={:?}",
+        "[TxDispacher] {prefix} slot={} route={:?} fifo={} gbx={} leader_region={} ingress={} leader={:?}",
         plan.slot,
         plan.route,
         plan.fifo,
+        plan.gbx,
         plan.leader_region,
         plan.ingress,
         plan.leader
@@ -876,6 +924,8 @@ impl<O: SlotOracle> TxDispacher<O> {
         push_pool!(self.stellium, "Stellium", "HTTP");
         #[cfg(feature = "syncro")]
         push_pool!(self.syncro, "Syncro", "HTTP");
+        #[cfg(feature = "titan")]
+        push_pool!(self.titan, "Titan", "gRPC");
         #[cfg(feature = "jito")]
         push_pool!(self.jito, "Jito", "HTTP");
         #[cfg(feature = "landx")]
@@ -1122,6 +1172,10 @@ impl<O: SlotOracle> TxDispacher<O> {
     /// 不会在这里查 DB；DB 数据由 oracle 的后台刷新任务预先载入。
     pub fn plan(&self, target_slot: u64) -> SendPlan {
         let info = self.oracle.leader_at(target_slot);
+        let gbx = {
+            let snap = self.gbx.read().unwrap_or_else(|e| e.into_inner());
+            snap.contains(target_slot, info.as_ref())
+        };
         let leader_region = info
             .as_ref()
             .and_then(|i| i.region.as_deref())
@@ -1134,7 +1188,46 @@ impl<O: SlotOracle> TxDispacher<O> {
             leader_region,
             ingress: self.region_profile.ingress_for(leader_region),
             leader: info,
+            gbx,
         }
+    }
+
+    /// 刷新 GBX leader 快照（来自 Titan `GetConnectedLeaders`）。
+    ///
+    /// 返回 `(validator 数, slot 数)`。`refresh_gbx_leaders` 只在 `titan` feature 下存在。
+    #[cfg(feature = "titan")]
+    pub async fn refresh_gbx_leaders(&self) -> Result<(usize, usize), String> {
+        let pool = self
+            .titan
+            .as_ref()
+            .ok_or_else(|| "titan channel not configured".to_string())?;
+        let snap = fetch_gbx_snapshot(pool.current().as_ref()).await?;
+        let (validators, slots) = (snap.validators.len(), snap.slots.len());
+        *self.gbx.write().unwrap_or_else(|e| e.into_inner()) = snap;
+        Ok((validators, slots))
+    }
+
+    /// 启动后台任务，每 60s 刷新一次 GBX leader 快照。
+    #[cfg(feature = "titan")]
+    pub fn spawn_gbx_refresh(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let titan = Arc::clone(self.titan.as_ref()?);
+        let gbx = Arc::clone(&self.gbx);
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.tick().await; // 第一次 tick 是立即返回，跳过（启动时已经同步拉过一次）
+            loop {
+                interval.tick().await;
+                match fetch_gbx_snapshot(titan.current().as_ref()).await {
+                    Ok(snap) => {
+                        let validators = snap.validators.len();
+                        let slots = snap.slots.len();
+                        *gbx.write().unwrap_or_else(|e| e.into_inner()) = snap;
+                        log::debug!("[TxDispacher] GBX leader 刷新完成: validators={validators} slots={slots}");
+                    }
+                    Err(e) => log::warn!("[TxDispacher] GBX leader 刷新失败: {e}"),
+                }
+            }
+        }))
     }
 
     /// 纯函数：`LeaderInfo` → route（不查 oracle）。
@@ -1229,7 +1322,7 @@ impl<O: SlotOracle> TxDispacher<O> {
                 ctx,
                 with_plan_ctx(
                     &plan,
-                    strategy::dispatch(self, ixs, ctx, plan.route, None, (cu.0, None), confirm_timeout_secs),
+                    strategy::dispatch(self, ixs, ctx, plan.route, None, (cu.0, None), plan.gbx, confirm_timeout_secs),
                 ),
             )
             .await
@@ -1239,7 +1332,7 @@ impl<O: SlotOracle> TxDispacher<O> {
             ctx,
             with_plan_ctx(
                 &plan,
-                strategy::dispatch(self, ixs, ctx, plan.route, tip_strategy, cu, confirm_timeout_secs),
+                strategy::dispatch(self, ixs, ctx, plan.route, tip_strategy, cu, plan.gbx, confirm_timeout_secs),
             ),
         )
         .await
@@ -1304,7 +1397,16 @@ impl<O: SlotOracle> TxDispacher<O> {
             ctx,
             with_plan_ctx(
                 &plan,
-                strategy::dispatch_tip_only(self, ixs, ctx, plan.route, min_tip_floor, cu_limit, confirm_timeout_secs),
+                strategy::dispatch_tip_only(
+                    self,
+                    ixs,
+                    ctx,
+                    plan.route,
+                    min_tip_floor,
+                    cu_limit,
+                    plan.gbx,
+                    confirm_timeout_secs,
+                ),
             ),
         )
         .await
@@ -1354,6 +1456,7 @@ impl<O: SlotOracle> TxDispacher<O> {
                         plan.route,
                         None,
                         (Some(config.cu_limit), None),
+                        plan.gbx,
                         confirm_timeout_secs,
                     ),
                 ),
@@ -1365,7 +1468,7 @@ impl<O: SlotOracle> TxDispacher<O> {
             ctx,
             with_plan_ctx(
                 &plan,
-                strategy::dispatch_with_cost(self, ixs, ctx, plan.route, config, confirm_timeout_secs),
+                strategy::dispatch_with_cost(self, ixs, ctx, plan.route, config, plan.gbx, confirm_timeout_secs),
             ),
         )
         .await
@@ -1513,6 +1616,7 @@ impl<O: SlotOracle> TxDispacher<O> {
                             cfg.as_tip_config(),
                             if plan.fifo { None } else { tip_leg_gas },
                             cfg.memo,
+                            plan.gbx,
                             confirm_timeout_secs,
                         ),
                     ),
@@ -1569,6 +1673,7 @@ impl<O: SlotOracle> TxDispacher<O> {
                         },
                         None, // 保底 gas：FIFO 下不给
                         memo,
+                        plan.gbx,
                         confirm_timeout_secs,
                     ),
                 ),
@@ -1580,7 +1685,7 @@ impl<O: SlotOracle> TxDispacher<O> {
             ctx,
             with_plan_ctx(
                 &plan,
-                strategy::dispatch_with_cost_v1(self, ixs, ctx, plan.route, config, memo, confirm_timeout_secs),
+                strategy::dispatch_with_cost_v1(self, ixs, ctx, plan.route, config, memo, plan.gbx, confirm_timeout_secs),
             ),
         )
         .await
@@ -2236,6 +2341,73 @@ mod tests {
             assert_eq!(copied.memo, tagged.memo);
             assert_eq!(cfg.memo, None);
         }
+    }
+
+    // ── GBX leader 判定 ─────────────────────────────────────────────────────
+
+    struct LeaderFixture {
+        leader: Option<solana_sdk::pubkey::Pubkey>,
+        client_type: ClientType,
+        name: Option<&'static str>,
+    }
+
+    impl SlotOracle for LeaderFixture {
+        fn leader_at(&self, _slot: u64) -> Option<LeaderInfo> {
+            Some(LeaderInfo {
+                client_type: self.client_type.clone(),
+                name: self.name.map(str::to_string),
+                leader: self.leader,
+                client_type_id: None,
+                region: None,
+            })
+        }
+    }
+
+    #[test]
+    fn gbx_snapshot_matches_leader_pubkey() {
+        let pk = solana_sdk::pubkey::Pubkey::new_from_array([7u8; 32]);
+        let d = TxDispacher::builder(LeaderFixture {
+            leader: Some(pk),
+            client_type: ClientType::Agave,
+            name: Some("Some Validator"),
+        })
+        .build();
+        // 没刷新前一律 false
+        assert!(!d.plan(100).gbx);
+
+        *d.gbx.write().unwrap() = GbxSnapshot::from_leaders(vec![(pk, vec![])]);
+        let plan = d.plan(100);
+        assert!(plan.gbx, "validator 在 GBX 连接列表里应命中");
+        assert_eq!(plan.route, SendRoute::Fallback, "GBX 只是叠加在普通 Fallback 上，不改路由");
+
+        // 另一个 pubkey 不命中
+        *d.gbx.write().unwrap() =
+            GbxSnapshot::from_leaders(vec![(solana_sdk::pubkey::Pubkey::new_from_array([8u8; 32]), vec![])]);
+        assert!(!d.plan(100).gbx);
+    }
+
+    #[test]
+    fn gbx_snapshot_matches_slot_even_without_leader_info() {
+        let d = TxDispacher::builder(NoopOracle).build();
+        *d.gbx.write().unwrap() =
+            GbxSnapshot::from_leaders(vec![(solana_sdk::pubkey::Pubkey::new_from_array([9u8; 32]), vec![555])]);
+        assert!(d.plan(555).gbx);
+        assert!(!d.plan(556).gbx);
+    }
+
+    #[test]
+    fn gbx_does_not_override_jito_or_harmonic_routes() {
+        let pk = solana_sdk::pubkey::Pubkey::new_from_array([7u8; 32]);
+        let d = TxDispacher::builder(LeaderFixture {
+            leader: Some(pk),
+            client_type: ClientType::JitoLabs,
+            name: None,
+        })
+        .build();
+        *d.gbx.write().unwrap() = GbxSnapshot::from_leaders(vec![(pk, vec![])]);
+        let plan = d.plan(100);
+        assert!(plan.gbx);
+        assert_eq!(plan.route, SendRoute::Jito);
     }
 
     // ── 调用格式展示（不实际发送，只演示 API 形状）─────────────────────────
