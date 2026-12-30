@@ -591,7 +591,8 @@ pub enum SendRoute {
 
 /// 当前接入 GBX 的 leader 快照，来自 Titan `GetConnectedLeaders`。
 ///
-/// 注意：GBX 是 Titan 的区块市场，任何验证者都可能接入；`slot_leader.name`
+/// 注意：GBX（Gravity Block Exchange）是开放的 Solana blockspace 市场，Titan 是接入它的 builder 之一；
+/// 任何验证者都可能接入；`slot_leader.name`
 /// 里既没有固定的 `GBX` 也没有 `Titan`（实测只有一个无关的 `Titan Analytics`）。
 /// 因此必须按 Titan 接口给出的 (validator, slots) 动态判断，不能按名字匹配。
 #[derive(Debug, Default, Clone)]
